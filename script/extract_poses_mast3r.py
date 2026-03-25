@@ -25,7 +25,7 @@ from exp_config import (load_config, get_paths, validate_config,
 
 MAST3R_ROOT = os.environ.get(
     "MAST3R_ROOT",
-    "/Users/yue/AIoTGarageProject/third_party/mast3r"
+    str(Path(__file__).resolve().parent.parent.parent / "third_party" / "mast3r")
 )
 
 
