@@ -122,6 +122,12 @@ def main():
     update_config(args.exp_dir, {"mast3r_pose_time_sec": f"{pose_time:.1f}"})
     print(f"Pose time written to config.txt: {pose_time:.1f}s")
 
+    # Save MASt3R internal image resolution (for intrinsics scaling in back_projection)
+    mast3r_H, mast3r_W = imgs[0]['true_shape'][0].tolist()
+    np.save(os.path.join(OUTPUT_DIR, "mast3r_img_shape.npy"),
+            np.array([mast3r_H, mast3r_W], dtype=np.int32))
+    print(f"MASt3R internal resolution: {mast3r_W}x{mast3r_H}")
+
     np.save(os.path.join(OUTPUT_DIR, "poses.npy"),            poses_np)
     np.save(os.path.join(OUTPUT_DIR, "focals.npy"),           focals_np)
     np.save(os.path.join(OUTPUT_DIR, "principal_points.npy"), pp_np)

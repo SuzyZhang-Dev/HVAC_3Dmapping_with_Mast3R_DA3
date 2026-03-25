@@ -32,9 +32,10 @@ data/
       config.txt                 ← parameters + auto-written results
       frames/
         frame_000000/
-          rgb.jpg                ← video frame (Epic 2)
+          rgb.jpg                ← video frame (Epic 2) / OAK-D RGB (Epic 3)
           mono_left.jpg          ← OAK-D left mono (Epic 3)
-          depth_stereo.npy       ← OAK-D VPU depth (Epic 3)
+          mono_right.jpg         ← OAK-D right mono (Epic 3; role TBC in Epic 4 — may be used for stereo MASt3R)
+          depth_stereo.npy       ← OAK-D VPU depth, uint16 mm (Epic 3)
           depth_da3.npy          ← DA3 output (Step 3)
           depth_fused.npy        ← fused depth (Epic 3+)
         frame_000001/
@@ -245,16 +246,41 @@ python script/evaluate_quality.py --exp_dir data/experiments/exp_NNN
 
 ## Switching to OAK-D Input (Epic 3)
 
-When OAK-D capture is ready, the only changes needed are:
+Step 1 (`extract_frames_from_video.py`) is replaced by `capture_and_save.py` running
+on the Jetson. Steps 2–5 run on Mac as before and are completely unaware of the data source.
 
-1. In `config.txt`:
-   ```
-   input_source : oakd
-   depth_source : fused   # or stereo, depending on validation results
-   ```
+### Step 0b — Capture frames on Jetson (replaces Step 1)
 
-2. Run `capture_frames_oakd.py` instead of `extract_frames_from_video.py`  
-   (Step 2 onwards is identical)
+```bash
+# On Jetson (SSH in first)
+ssh iml@192.168.50.15 / ssh jetson
+python3 ~/scripts/capture_and_save.py --delay 10 --save_fps 2 --max_frames 50
+```
+
+Key parameters (mirror pipeline.md config fields):
+
+| Flag | Config field | Default |
+|---|---|---|
+| `--save_fps` | `extract_fps` | 2 |
+| `--max_frames` | `extract_max_frames` | 50 |
+| `--delay` | — | 0 (seconds countdown before recording starts) |
+
+### Transfer to Mac
+
+```bash
+# On Mac
+scp -r iml@192.168.50.15:/home/iml/duct_capture/exp_<timestamp> ~/data/experiments/
+```
+
+Then open `config.txt` inside the experiment directory and fill in `scene_type` and
+`lighting` before running Step 2. The `frames/frame_NNNNNN/` layout is identical to
+Epic 2 — Steps 2–5 continue unchanged.
+
+> In `config.txt`, set:
+> ```
+> input_source : oakd
+> depth_source : stereo   # or fused, once DA3 fusion is validated in Epic 4
+> ```
 
 Steps 2–5 are completely unaware of the data source.
 
@@ -263,13 +289,26 @@ Steps 2–5 are completely unaware of the data source.
 ## Quick Reference
 
 ```bash
-# Full pipeline for a new experiment
+# ── Epic 2: video input (Mac only) ──────────────────────────────────────────
 conda activate mast3r
 
 python script/new_experiment.py --video raw_videos/xxx.mp4 --note "your note"
 # → edit config.txt: fill scene_type, lighting, video_source
 
 python script/extract_frames_from_video.py  --exp_dir data/experiments/exp_NNN
+python script/extract_poses_mast3r.py       --exp_dir data/experiments/exp_NNN
+
+# ── Epic 3: OAK-D input (Jetson capture → Mac processing) ───────────────────
+# On Jetson:
+#   ssh iml@192.168.50.15
+#   python3 ~/scripts/capture_and_save.py --delay 10 --save_fps 2 --max_frames 50
+#
+# On Mac:
+#   scp -r iml@192.168.50.15:/home/iml/duct_capture/exp_<ts> ~/data/experiments/
+#   → edit config.txt: fill scene_type, lighting; set input_source=oakd
+#
+# Then continue from Step 2 on Mac as normal:
+conda activate mast3r
 python script/extract_poses_mast3r.py       --exp_dir data/experiments/exp_NNN
 
 conda activate da3

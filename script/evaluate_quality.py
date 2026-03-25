@@ -57,18 +57,38 @@ def project_sparse_to_depth(pts3d_world, pose_c2w, focal, cx, cy, H, W):
 
 def scale_shift_align(depth_rel, z_sparse, u, v):
     H, W = depth_rel.shape
-    ui   = np.clip(np.round(u).astype(int), 0, W - 1)
-    vi   = np.clip(np.round(v).astype(int), 0, H - 1)
-    d_vals = depth_rel[vi, ui].astype(float)
+    ui = np.clip(np.round(u).astype(int), 0, W - 1)
+    vi = np.clip(np.round(v).astype(int), 0, H - 1)
+
+    # 1. give any pixel an unique index
+    pixel_idx = vi * W + ui
+
+    # 2. sort the sparse points from nearest to furthest
+    sort_mask = np.argsort(z_sparse)
+    pixel_idx_sorted = pixel_idx[sort_mask]
+    z_sparse_sorted = z_sparse[sort_mask]
+
+    # 3. only keep the nearest point
+    _, unique_first_idx = np.unique(pixel_idx_sorted, return_index=True)
+
+    ui_clean = ui[sort_mask][unique_first_idx]
+    vi_clean = vi[sort_mask][unique_first_idx]
+    z_sparse_clean = z_sparse_sorted[unique_first_idx]
+
+    d_vals = depth_rel[vi_clean, ui_clean].astype(float)
     lo, hi = np.percentile(d_vals, DEPTH_PERCENTILE)
-    ok     = (d_vals >= lo) & (d_vals <= hi) & (z_sparse > 0)
+    ok = (d_vals >= lo) & (d_vals <= hi) & (z_sparse_clean > 0)
+
     if ok.sum() < 4:
         return None, None, None, None
-    d_ok, z_ok = d_vals[ok], z_sparse[ok]
-    A      = np.stack([d_ok, np.ones_like(d_ok)], axis=1)
-    s, t   = np.linalg.lstsq(A, z_ok, rcond=None)[0]
+
+    d_ok, z_ok = d_vals[ok], z_sparse_clean[ok]
+
+    A = np.stack([d_ok, np.ones_like(d_ok)], axis=1)
+    s, t = np.linalg.lstsq(A, z_ok, rcond=None)[0]  # [cite: 13]
     z_pred = s * d_ok + t
-    r      = np.corrcoef(z_ok, z_pred)[0, 1]
+    r = np.corrcoef(z_ok, z_pred)[0, 1]  # [cite: 13]
+
     return s, t, r, (d_ok, z_ok, z_pred)
 
 
