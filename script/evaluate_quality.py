@@ -65,7 +65,8 @@ def check_poses(poses):
     return results
 
 
-def check_depth_scale(poses, focals, pp, frame_dirs, depth_source, sparse_pts):
+def check_depth_scale(poses, focals, pp, frame_dirs, depth_source, sparse_pts,
+                      mast3r_H=None, mast3r_W=None):
     results = []
     depth_filename = {
         "da3"    : "depth_da3.npy",
@@ -83,8 +84,18 @@ def check_depth_scale(poses, focals, pp, frame_dirs, depth_source, sparse_pts):
 
         depth  = np.load(str(depth_path))
         H, W   = depth.shape
-        fx     = float(focals[i])
-        cx, cy = float(pp[i, 0]), float(pp[i, 1])
+
+        # Scale MASt3R intrinsics to depth map resolution
+        if mast3r_H is not None and (H != mast3r_H or W != mast3r_W):
+            scale_x = W / mast3r_W
+            scale_y = H / mast3r_H
+            fx = float(focals[i]) * scale_x
+            fy = float(focals[i]) * scale_y
+            cx = float(pp[i, 0]) * scale_x
+            cy = float(pp[i, 1]) * scale_y
+        else:
+            fx = float(focals[i])
+            cx, cy = float(pp[i, 0]), float(pp[i, 1])
 
         uv, z_sparse = project_sparse_to_depth(
             sparse_pts, poses[i], fx, cx, cy, H, W)
@@ -294,12 +305,23 @@ def main():
     print("\n[3/4] Checking pose continuity...")
     pose_results = check_poses(poses)
 
+    # ── MASt3R internal resolution (for intrinsics scaling) ─────────────────
+    shape_path = paths["mast3r_dir"] / "mast3r_img_shape.npy"
+    if shape_path.exists():
+        mast3r_shape = np.load(str(shape_path))
+        mast3r_H, mast3r_W = int(mast3r_shape[0]), int(mast3r_shape[1])
+        print(f"   MASt3R internal resolution: {mast3r_W}x{mast3r_H}")
+    else:
+        mast3r_H = mast3r_W = None
+        print(f"   [WARN] mast3r_img_shape.npy not found — no intrinsics scaling")
+
     # ── Check 2: Depth scale ─────────────────────────────────────────────────
     depth_results = []
     if sparse_pts is not None:
         print("[3/4] Checking depth scale alignment...")
         depth_results = check_depth_scale(
-            poses, focals, pp, frame_dirs, depth_source, sparse_pts)
+            poses, focals, pp, frame_dirs, depth_source, sparse_pts,
+            mast3r_H, mast3r_W)
 
     # ── Plots & report ───────────────────────────────────────────────────────
     print("\n[4/4] Generating plots and report...")
