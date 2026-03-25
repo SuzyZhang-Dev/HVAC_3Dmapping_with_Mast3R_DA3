@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exp_config import (load_config, get_paths, validate_config,
                         list_frame_dirs, cfg_str, update_config, print_config)
+from geometry_utils import project_sparse_to_depth, scale_shift_align
 
 
 # ── Thresholds ───────────────────────────────────────────────────────────────
@@ -33,7 +34,6 @@ MAX_STEP_M       = 0.5
 MAX_ROT_DEG      = 45.0
 MIN_PEARSON_R    = 0.7
 MIN_SPARSE_PTS   = 10
-DEPTH_PERCENTILE = (2, 98)
 
 
 # ── Geometry helpers ─────────────────────────────────────────────────────────
@@ -41,55 +41,6 @@ DEPTH_PERCENTILE = (2, 98)
 def rotation_angle_deg(R):
     cos_val = np.clip((np.trace(R) - 1.0) / 2.0, -1.0, 1.0)
     return np.degrees(np.arccos(cos_val))
-
-
-def project_sparse_to_depth(pts3d_world, pose_c2w, focal, cx, cy, H, W):
-    pose_w2c = np.linalg.inv(pose_c2w)
-    ones     = np.ones((pts3d_world.shape[0], 1))
-    pts_cam  = (pose_w2c @ np.hstack([pts3d_world, ones]).T)[:3].T
-    valid_z  = pts_cam[:, 2] > 0
-    pts_cam  = pts_cam[valid_z]
-    u = pts_cam[:, 0] / pts_cam[:, 2] * focal + cx
-    v = pts_cam[:, 1] / pts_cam[:, 2] * focal + cy
-    in_bounds = (u >= 0) & (u < W) & (v >= 0) & (v < H)
-    return np.stack([u[in_bounds], v[in_bounds]], axis=1), pts_cam[in_bounds, 2]
-
-
-def scale_shift_align(depth_rel, z_sparse, u, v):
-    H, W = depth_rel.shape
-    ui = np.clip(np.round(u).astype(int), 0, W - 1)
-    vi = np.clip(np.round(v).astype(int), 0, H - 1)
-
-    # 1. give any pixel an unique index
-    pixel_idx = vi * W + ui
-
-    # 2. sort the sparse points from nearest to furthest
-    sort_mask = np.argsort(z_sparse)
-    pixel_idx_sorted = pixel_idx[sort_mask]
-    z_sparse_sorted = z_sparse[sort_mask]
-
-    # 3. only keep the nearest point
-    _, unique_first_idx = np.unique(pixel_idx_sorted, return_index=True)
-
-    ui_clean = ui[sort_mask][unique_first_idx]
-    vi_clean = vi[sort_mask][unique_first_idx]
-    z_sparse_clean = z_sparse_sorted[unique_first_idx]
-
-    d_vals = depth_rel[vi_clean, ui_clean].astype(float)
-    lo, hi = np.percentile(d_vals, DEPTH_PERCENTILE)
-    ok = (d_vals >= lo) & (d_vals <= hi) & (z_sparse_clean > 0)
-
-    if ok.sum() < 4:
-        return None, None, None, None
-
-    d_ok, z_ok = d_vals[ok], z_sparse_clean[ok]
-
-    A = np.stack([d_ok, np.ones_like(d_ok)], axis=1)
-    s, t = np.linalg.lstsq(A, z_ok, rcond=None)[0]  # [cite: 13]
-    z_pred = s * d_ok + t
-    r = np.corrcoef(z_ok, z_pred)[0, 1]  # [cite: 13]
-
-    return s, t, r, (d_ok, z_ok, z_pred)
 
 
 # ── Checks ───────────────────────────────────────────────────────────────────

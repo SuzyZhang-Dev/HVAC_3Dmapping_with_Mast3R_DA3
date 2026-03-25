@@ -24,6 +24,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exp_config import (load_config, get_paths, validate_config,
                         list_frame_dirs, cfg_str, print_config)
+from geometry_utils import project_sparse_to_depth, scale_shift_align
 
 
 def load_oakd_intrinsics(exp_dir):
@@ -129,6 +130,84 @@ def main():
         depth_files = depth_files[:n]
         conf_files  = conf_files[:n]
 
+    # ── Scale alignment for stereo/fused depth ──────────────────────────────
+    #  MASt3R poses have their own scale; stereo depth is in real-world metres.
+    #  We fit z_mast3r = s * depth_stereo + t using sparse point correspondences,
+    #  then apply depth_aligned = s * depth + t before back-projection.
+    #  DA3 depth is relative and already consistent with MASt3R — no alignment.
+    stereo_scale = None
+    stereo_shift = None
+
+    if depth_source in ("stereo", "fused"):
+        sparse_ply = paths["mast3r_dir"] / "sparse_pointcloud.ply"
+        if not sparse_ply.exists():
+            print(f"[ERROR] depth_source='{depth_source}' requires sparse_pointcloud.ply "
+                  f"for scale alignment.")
+            print(f"        Re-run extract_poses_mast3r.py to generate it.")
+            sys.exit(1)
+
+        # Load sparse point cloud (reuse same parsing as evaluate_quality)
+        import struct, re
+        with open(str(sparse_ply), 'rb') as f:
+            raw = f.read()
+        header_end = raw.find(b'end_header\n') + len(b'end_header\n')
+        header     = raw[:header_end].decode('ascii', errors='ignore')
+        num_verts  = int(re.search(r'element vertex (\d+)', header).group(1))
+        if 'format ascii' in header:
+            lines_ply  = raw[header_end:].decode('ascii').strip().split('\n')
+            sparse_pts = np.array([[float(x) for x in l.split()[:3]]
+                                   for l in lines_ply[:num_verts]])
+        else:
+            props   = re.findall(r'property (\S+) (\S+)', header)
+            fmt_map = {'float':'f','uchar':'B','double':'d','int':'i','uint':'I','short':'h'}
+            fmt     = '<' + ''.join(fmt_map.get(p[0], 'f') for p in props)
+            sz      = struct.calcsize(fmt)
+            pts_raw = [struct.unpack_from(fmt, raw, header_end + j * sz)
+                       for j in range(num_verts)]
+            sparse_pts = np.array(pts_raw)[:, :3].astype(float)
+        print(f"Loaded {len(sparse_pts):,} sparse points for scale alignment")
+
+        # Accumulate correspondences across all frames for a robust global fit
+        all_d_stereo = []
+        all_z_mast3r = []
+        for i, depth_path in enumerate(depth_files):
+            depth_raw = np.load(str(depth_path)).astype(np.float32)
+            if depth_source == "stereo":
+                depth_raw = depth_raw / 1000.0   # mm → m
+            H_d, W_d = depth_raw.shape
+            fx_m = float(focals[i])
+            cx_m, cy_m = float(pp[i, 0]), float(pp[i, 1])
+
+            uv, z_sparse = project_sparse_to_depth(
+                sparse_pts, poses[i], fx_m, cx_m, cy_m, H_d, W_d)
+            if len(z_sparse) == 0:
+                continue
+
+            ui = np.clip(np.round(uv[:, 0]).astype(int), 0, W_d - 1)
+            vi = np.clip(np.round(uv[:, 1]).astype(int), 0, H_d - 1)
+            d_vals = depth_raw[vi, ui].astype(float)
+            valid = (d_vals > 0) & np.isfinite(d_vals) & (z_sparse > 0)
+            all_d_stereo.append(d_vals[valid])
+            all_z_mast3r.append(z_sparse[valid])
+
+        all_d_stereo = np.concatenate(all_d_stereo)
+        all_z_mast3r = np.concatenate(all_z_mast3r)
+
+        if len(all_d_stereo) < 10:
+            print(f"[ERROR] Only {len(all_d_stereo)} sparse correspondences — "
+                  f"not enough for reliable scale alignment.")
+            sys.exit(1)
+
+        # Robust fit: z_mast3r = s * d_stereo + t
+        A = np.stack([all_d_stereo, np.ones_like(all_d_stereo)], axis=1)
+        stereo_scale, stereo_shift = np.linalg.lstsq(A, all_z_mast3r, rcond=None)[0]
+        r = np.corrcoef(all_d_stereo, all_z_mast3r)[0, 1]
+        print(f"Scale alignment: s={stereo_scale:.4f}  t={stereo_shift:.4f}  "
+              f"(r={r:.3f}, {len(all_d_stereo)} correspondences)")
+        if r < 0.5:
+            print(f"[WARN] Low correlation (r={r:.3f}) — stereo depth and MASt3R "
+                  f"scale may be poorly aligned. Result quality may be low.")
+
     # ── Back-projection ──────────────────────────────────────────────────────
     all_points = []
     all_colors = []
@@ -140,6 +219,8 @@ def main():
         depth = np.load(str(depth_path)).astype(np.float32)   # (H, W)
         if depth_source == "stereo":
             depth = depth / 1000.0     # mm → m
+        if stereo_scale is not None:
+            depth = stereo_scale * depth + stereo_shift
         H, W = depth.shape
         pose = poses[i]   # [4, 4] c2w
 
