@@ -103,7 +103,7 @@ def main():
         "da3"    : "depth_da3.npy",
         "stereo" : "depth_stereo.npy",
         "fused"  : "depth_fused.npy",
-    }.get(depth_source, "depth_da3.npy")
+    }.get(depth_source, "depth_da3.npy") # fallback option to da3 depth if typo.
 
     depth_files = []
     conf_files  = []
@@ -150,6 +150,8 @@ def main():
         import struct, re
         with open(str(sparse_ply), 'rb') as f:
             raw = f.read()
+        # .ply files has header at the beginning, contains point counts
+        # might be ascii format, then parse x,y,z
         header_end = raw.find(b'end_header\n') + len(b'end_header\n')
         header     = raw[:header_end].decode('ascii', errors='ignore')
         num_verts  = int(re.search(r'element vertex (\d+)', header).group(1))
@@ -157,6 +159,7 @@ def main():
             lines_ply  = raw[header_end:].decode('ascii').strip().split('\n')
             sparse_pts = np.array([[float(x) for x in l.split()[:3]]
                                    for l in lines_ply[:num_verts]])
+        # get sparse_pts, which is a (N,3) array
         else:
             props   = re.findall(r'property (\S+) (\S+)', header)
             fmt_map = {'float':'f','uchar':'B','double':'d','int':'i','uint':'I','short':'h'}
@@ -175,8 +178,17 @@ def main():
             if depth_source == "stereo":
                 depth_raw = depth_raw / 1000.0   # mm → m
             H_d, W_d = depth_raw.shape
-            fx_m = float(focals[i])
-            cx_m, cy_m = float(pp[i, 0]), float(pp[i, 1])
+
+            # MASt3R intrinsics -> scale to depth map resolution to avoid trapezoid shape dense ply
+            if mast3r_H is not None and (H_d != mast3r_H or W_d != mast3r_W):
+                sx = W_d / mast3r_W
+                sy = H_d / mast3r_H
+                fx_m = float(focals[i]) * sx
+                cx_m = float(pp[i, 0]) * sx
+                cy_m = float(pp[i, 1]) * sy
+            else:
+                fx_m = float(focals[i])
+                cx_m, cy_m = float(pp[i, 0]), float(pp[i, 1])
 
             uv, z_sparse = project_sparse_to_depth(
                 sparse_pts, poses[i], fx_m, cx_m, cy_m, H_d, W_d)
@@ -186,7 +198,9 @@ def main():
             ui = np.clip(np.round(uv[:, 0]).astype(int), 0, W_d - 1)
             vi = np.clip(np.round(uv[:, 1]).astype(int), 0, H_d - 1)
             d_vals = depth_raw[vi, ui].astype(float)
-            valid = (d_vals > 0) & np.isfinite(d_vals) & (z_sparse > 0)
+            #valid = (d_vals > 0) & np.isfinite(d_vals) & (z_sparse > 0)
+            valid = (d_vals > 0.2) & (d_vals < 10.0) & np.isfinite(d_vals) & (z_sparse > 0)
+
             all_d_stereo.append(d_vals[valid])
             all_z_mast3r.append(z_sparse[valid])
 
@@ -217,6 +231,7 @@ def main():
 
     for i, depth_path in enumerate(depth_files):
         depth = np.load(str(depth_path)).astype(np.float32)   # (H, W)
+        raw_valid = depth > 0
         if depth_source == "stereo":
             depth = depth / 1000.0     # mm → m
         if stereo_scale is not None:
@@ -253,9 +268,9 @@ def main():
             if conf.shape != (H, W):
                 import cv2
                 conf = cv2.resize(conf, (W, H), interpolation=cv2.INTER_LINEAR)
-            valid = (depth > 0) & np.isfinite(depth) & (conf > conf_threshold)
+            valid = raw_valid & (depth > 0) & np.isfinite(depth) &np.isfinite(depth)& (conf > conf_threshold)
         else:
-            valid = (depth > 0) & np.isfinite(depth)
+            valid = raw_valid& (depth > 0) & np.isfinite(depth)
 
         uu, vv = np.meshgrid(np.arange(W), np.arange(H))
 
