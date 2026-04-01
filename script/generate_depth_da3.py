@@ -195,6 +195,17 @@ def main():
     print(f"Found {n_frames} frames  (input_source={input_source})")
 
     # ── Load OAK-D intrinsics ────────────────────────────────────────────
+    # intrinsics_array, calib = load_oakd_intrinsics(args.exp_dir, n_frames)
+    # if calib is not None:
+    #     print(f"✓ OAK-D intrinsics: "
+    #           f"fx={calib['fx']:.1f}  fy={calib['fy']:.1f}  "
+    #           f"cx={calib['cx']:.1f}  cy={calib['cy']:.1f}  "
+    #           f"({calib['width']}×{calib['height']})")
+    # else:
+    #     print("No stereo_intrinsics.json — DA3 will estimate intrinsics")
+
+    # ── Load intrinsics ────────────────────────────────────────────────────
+    #  Priority: OAK-D calibration > MASt3R estimated > None
     intrinsics_array, calib = load_oakd_intrinsics(args.exp_dir, n_frames)
     if calib is not None:
         print(f"✓ OAK-D intrinsics: "
@@ -202,7 +213,46 @@ def main():
               f"cx={calib['cx']:.1f}  cy={calib['cy']:.1f}  "
               f"({calib['width']}×{calib['height']})")
     else:
-        print("No stereo_intrinsics.json — DA3 will estimate intrinsics")
+        # Fallback: build K from MASt3R focal/principal_points
+        focals_path = paths["mast3r_dir"] / "focals.npy"
+        pp_path = paths["mast3r_dir"] / "principal_points.npy"
+        shape_path = paths["mast3r_dir"] / "mast3r_img_shape.npy"
+        if focals_path.exists() and pp_path.exists():
+            focals = np.load(str(focals_path)).flatten().astype(np.float32)
+            pp = np.load(str(pp_path)).astype(np.float32)
+
+            # MASt3R intrinsics are at its internal resolution — scale to
+            # original image resolution so they match the images DA3 receives.
+            scale_x, scale_y = 1.0, 1.0
+            if shape_path.exists():
+                mast3r_shape = np.load(str(shape_path))
+                mast3r_H, mast3r_W = int(mast3r_shape[0]), int(mast3r_shape[1])
+                first_img = cv2.imread(str(image_paths[0]))
+                orig_H, orig_W = first_img.shape[:2]
+                scale_x = orig_W / mast3r_W
+                scale_y = orig_H / mast3r_H
+                print(f"  Intrinsics scale: MASt3R {mast3r_W}x{mast3r_H} "
+                      f"-> original {orig_W}x{orig_H}  "
+                      f"(sx={scale_x:.2f}, sy={scale_y:.2f})")
+
+            n = min(len(focals), n_frames)
+            K_list = []
+            for i in range(n):
+                K_list.append(np.array([
+                    [focals[i] * scale_x, 0.0, pp[i, 0] * scale_x],
+                    [0.0, focals[i] * scale_y, pp[i, 1] * scale_y],
+                    [0.0, 0.0, 1.0],
+                ], dtype=np.float32))
+            intrinsics_array = np.stack(K_list)
+            print(f"✓ MASt3R intrinsics (scaled): "
+                  f"fx={focals[0] * scale_x:.1f}  fy={focals[0] * scale_y:.1f}  "
+                  f"cx={pp[0, 0] * scale_x:.1f}  cy={pp[0, 1] * scale_y:.1f}  "
+                  f"({n} frames)")
+
+        else:
+            print("No intrinsics available — DA3 will estimate intrinsics")
+
+
 
     # ── Load MASt3R poses ────────────────────────────────────────────────
     extrinsics_array = None

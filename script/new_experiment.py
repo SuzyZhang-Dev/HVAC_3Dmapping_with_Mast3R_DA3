@@ -152,22 +152,19 @@ def create_experiment(exp_id: str, project_root: Path,
 ✅  Experiment {exp_id} ready.
 
 Next steps:
-  1. Extract frames:
-     python script/extract_frames_from_video.py \\
-       --input data/raw_videos/{exp_id}_<video>.mp4 \\
-       --output data/experiments/{exp_id}/frames \\
-       --fps 2 --max_frames 50
+  1. Extract frames: NNN = experiment id
+     python script/extract_frames_from_video.py --exp_dir data/experiments/exp_NNN --fps n
 
   2. Run MASt3R:
-     python script/extract_poses_mast3r.py
+     python script/extract_poses_mast3r.py  --exp_dir data/experiments/exp_NNN
      (edit IMAGE_DIR / OUTPUT_DIR inside the script to point to {exp_id})
 
   3. Run DA3:
-     python script/generate_depth_da3.py
+     python script/generate_depth_da3.py  --exp_dir data/experiments/exp_NNN
      (edit FRAMES_DIR / OUTPUT_DIR to point to {exp_id})
 
   4. Back-project:
-     python script/back_projection.py
+     python script/back_projection.py  --exp_dir data/experiments/exp_NNN
      (edit paths to point to {exp_id})
 
   5. Evaluate:
