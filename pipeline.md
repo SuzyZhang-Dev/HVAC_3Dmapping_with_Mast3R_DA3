@@ -37,7 +37,6 @@ data/
           mono_right.jpg         ← OAK-D right mono (Epic 3; role TBC in Epic 4 — may be used for stereo MASt3R)
           depth_stereo.npy       ← OAK-D VPU depth, uint16 mm (Epic 3)
           depth_da3.npy          ← DA3 output (Step 3)
-          depth_fused.npy        ← fused depth (Epic 3+)
         frame_000001/
           ...
       mast3r_output/
@@ -49,7 +48,6 @@ data/
         cache/                   ← MASt3R intermediate files (.gitignore)
       final_output/
         dense_pointcloud.ply     ← back-projection output
-        measurements.json        ← Epic 5 placeholder
       eval/
         pose_trajectory.png
         depth_scale_fit.png

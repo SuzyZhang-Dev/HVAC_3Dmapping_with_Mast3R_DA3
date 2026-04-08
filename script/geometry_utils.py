@@ -14,20 +14,27 @@ import numpy as np
 DEPTH_PERCENTILE = (2, 98)
 
 
-def project_sparse_to_depth(pts3d_world, pose_c2w, focal, cx, cy, H, W):
+def project_sparse_to_depth(pts3d_world, pose_c2w, focal, cx, cy, H, W,
+                            fy=None):
     """Project world-space 3D points into a camera frame.
 
-    Returns:
-        uv       — (M, 2) pixel coordinates of visible points
-        z_sparse — (M,)   depth in camera space
-    """
+        Parameters:
+            focal — fx (horizontal focal length in pixels)
+            fy    — fy (vertical focal length); defaults to focal if None (fx=fy)
+
+        Returns:
+            uv       — (M, 2) pixel coordinates of visible points
+            z_sparse — (M,)   depth in camera space
+        """
+    if fy is None:
+        fy = focal
     pose_w2c = np.linalg.inv(pose_c2w)
     ones     = np.ones((pts3d_world.shape[0], 1))
     pts_cam  = (pose_w2c @ np.hstack([pts3d_world, ones]).T)[:3].T
     valid_z  = pts_cam[:, 2] > 0
     pts_cam  = pts_cam[valid_z]
     u = pts_cam[:, 0] / pts_cam[:, 2] * focal + cx
-    v = pts_cam[:, 1] / pts_cam[:, 2] * focal + cy
+    v = pts_cam[:, 1] / pts_cam[:, 2] * fy + cy  # fy defaults to focal (fx=fy) if not provided
     in_bounds = (u >= 0) & (u < W) & (v >= 0) & (v < H)
     return np.stack([u[in_bounds], v[in_bounds]], axis=1), pts_cam[in_bounds, 2]
 
