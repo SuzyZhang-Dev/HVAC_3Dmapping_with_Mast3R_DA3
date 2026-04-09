@@ -48,7 +48,8 @@ def _get_orb_matcher():
 
 def orb_match_count(gray_a, gray_b) -> int:
     """Return the number of good ORB matches between two grayscale images.
-    if len is large, change is obvious, usually happens when camera turns."""
+    Fewer matches = more visual change (e.g. camera turns).
+    More matches = high similarity (e.g. straight corridor)."""
 
     orb, bf = _get_orb_matcher()
     kp_a, des_a = orb.detectAndCompute(gray_a, None)
@@ -261,6 +262,239 @@ def extract_frames_adaptive(video_path, output_base_dir, max_frames,
     return saved
 
 
+# ── Adaptive V2: two-pass budget-based extraction ──────────────────────────
+
+def extract_frames_adaptive_v2(video_path, output_base_dir, max_frames,
+                               blur_threshold, min_matches=80, sample_fps=8):
+    """
+    Two-pass adaptive frame extraction with budget allocation.
+
+    Unlike V1 (single greedy pass), V2 first scans the entire video to
+    identify high-change regions (turns) and low-change regions (straight),
+    then allocates the frame budget proportionally so turns get more frames.
+
+    Algorithm:
+      Pass 1 — Scan & segment:
+        - Sample at sample_fps, compute ORB matches between consecutive candidates.
+        - Divide candidates into windows. Classify each window as "turn" or
+          "straight" based on average ORB match count.
+      Pass 2 — Budget allocation & selection:
+        - Distribute max_frames across segments proportional to visual change.
+        - Within each segment, greedily select frames (same ORB logic as V1).
+        - In turn segments, relax blur filtering to avoid discarding critical frames.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        print(f"[ERROR] Cannot open: {video_path}")
+        return 0
+
+    video_fps    = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration     = total_frames / video_fps
+    interval     = max(1, int(video_fps / sample_fps))
+
+    print(f"\n{'='*60}")
+    print(f"Video        : {Path(video_path).name}")
+    print(f"FPS          : {video_fps:.1f}  |  Duration: {duration:.1f}s")
+    print(f"Candidate pool: every {interval} frames  (~{sample_fps} fps)")
+    print(f"Max save     : {max_frames}  |  Blur threshold: {blur_threshold}")
+    print(f"ORB min_matches: {min_matches}")
+    print(f"Mode         : adaptive V2 (two-pass budget)")
+    print(f"{'='*60}")
+
+    # ── Pass 1: collect all candidates with blur + gray ──────────────────
+    print(f"\n[Pass 1] Scanning video for candidates...")
+    candidates = []   # (video_frame_idx, blur_score, gray_small)
+    frame_idx  = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if frame_idx % interval == 0:
+            score = blur_score(frame)
+            gray  = _to_gray_small(frame)
+            candidates.append((frame_idx, score, gray))
+        frame_idx += 1
+
+    if not candidates:
+        cap.release()
+        return 0
+
+    blur_scores = [c[1] for c in candidates]
+    print(f"  Candidates: {len(candidates)}  (blur range: "
+          f"{min(blur_scores):.1f} ~ {max(blur_scores):.1f})")
+
+    # ── Compute consecutive ORB matches ──────────────────────────────────
+    consec_matches = []   # match count between candidate[i] and candidate[i+1]
+    for i in range(len(candidates) - 1):
+        m = orb_match_count(candidates[i][2], candidates[i + 1][2])
+        consec_matches.append(m)
+    consec_matches.append(consec_matches[-1] if consec_matches else 0)  # pad last
+
+    # ── Segment into windows & classify ──────────────────────────────────
+    # Window size: roughly 1 second of candidates
+    win_size = max(2, int(sample_fps))
+    n_cands  = len(candidates)
+    segments = []   # list of (start_idx, end_idx, seg_type, avg_matches)
+
+    for ws in range(0, n_cands, win_size):
+        we = min(ws + win_size, n_cands)
+        seg_matches = consec_matches[ws:we]
+        avg_m = np.mean(seg_matches)
+        # "turn" if average matches is low (scene changing fast)
+        seg_type = "turn" if avg_m < min_matches * 1.5 else "straight"
+        segments.append((ws, we, seg_type, avg_m))
+
+    # Merge adjacent segments of same type
+    merged = [segments[0]]
+    for seg in segments[1:]:
+        if seg[2] == merged[-1][2]:
+            prev = merged[-1]
+            new_start = prev[0]
+            new_end   = seg[1]
+            all_matches = consec_matches[new_start:new_end]
+            new_avg = np.mean(all_matches) if all_matches else 0
+            merged[-1] = (new_start, new_end, seg[2], new_avg)
+        else:
+            merged.append(seg)
+    segments = merged
+
+    print(f"\n[Pass 1] Segments found: {len(segments)}")
+    for i, (ws, we, stype, avg_m) in enumerate(segments):
+        n = we - ws
+        t_start = candidates[ws][0] / video_fps
+        t_end   = candidates[min(we - 1, n_cands - 1)][0] / video_fps
+        print(f"  Seg {i}: [{t_start:5.1f}s - {t_end:5.1f}s]  "
+              f"type={stype:8s}  candidates={n:3d}  avg_matches={avg_m:.0f}")
+
+    # ── Pass 2: allocate budget proportionally ───────────────────────────
+    print(f"\n[Pass 2] Allocating frame budget...")
+
+    # Weight: use inverse of avg_matches as change density
+    # Lower matches = higher change = more frames needed
+    seg_weights = []
+    for ws, we, stype, avg_m in segments:
+        n = we - ws
+        change_density = 1.0 / max(avg_m, 1.0)
+        weight = n * change_density
+        seg_weights.append(weight)
+
+    total_weight = sum(seg_weights)
+    if total_weight == 0:
+        total_weight = 1.0
+
+    # Allocate budget, ensuring each segment gets at least 2 frames
+    seg_budgets = []
+    for i, (ws, we, stype, avg_m) in enumerate(segments):
+        budget = max(2, int(round(max_frames * seg_weights[i] / total_weight)))
+        seg_budgets.append(budget)
+
+    # Adjust if total budget exceeds max_frames
+    while sum(seg_budgets) > max_frames:
+        idx = seg_budgets.index(max(seg_budgets))
+        seg_budgets[idx] -= 1
+    # If under budget, add to turn segments first
+    while sum(seg_budgets) < max_frames:
+        turn_indices = [i for i, s in enumerate(segments) if s[2] == "turn"]
+        if turn_indices:
+            idx = turn_indices[0]
+        else:
+            idx = seg_budgets.index(min(seg_budgets))
+        seg_budgets[idx] += 1
+
+    for i, (ws, we, stype, avg_m) in enumerate(segments):
+        n = we - ws
+        print(f"  Seg {i} ({stype:8s}): {n:3d} candidates -> budget {seg_budgets[i]:3d} frames")
+
+    # ── Select frames within each segment ────────────────────────────────
+    print(f"\n[Pass 2] Selecting frames per segment...")
+    all_selected = []   # (video_frame_idx, blur_score)
+
+    for seg_i, (ws, we, stype, avg_m) in enumerate(segments):
+        budget = seg_budgets[seg_i]
+        seg_candidates = candidates[ws:we]
+
+        if not seg_candidates:
+            continue
+
+        # For turn segments: relax blur filter significantly
+        if stype == "turn":
+            blur_floor = blur_threshold * 0.05  # almost no blur rejection
+        else:
+            blur_floor = blur_threshold * 0.3
+
+        # Greedy selection within segment
+        selected = []
+        last_gray = seg_candidates[0][2]
+        selected.append((seg_candidates[0][0], seg_candidates[0][1]))
+
+        for j in range(1, len(seg_candidates)):
+            if len(selected) >= budget:
+                break
+            vid_idx, bscore, gray = seg_candidates[j]
+
+            # Skip extremely blurry, but much more lenient for turns
+            if bscore < blur_floor:
+                print(f"    [blur-skip] frame {vid_idx:06d}  blur={bscore:.1f} < {blur_floor:.1f}")
+                continue
+
+            matches = orb_match_count(last_gray, gray)
+
+            # Adaptive threshold: if behind on budget, be less selective
+            fill_ratio = len(selected) / budget
+            if fill_ratio < 0.5:
+                local_thresh = min_matches * 2.0
+            else:
+                local_thresh = min_matches
+
+            if matches < local_thresh:
+                selected.append((vid_idx, bscore))
+                last_gray = gray
+
+        # If under budget, evenly sample remaining candidates
+        if len(selected) < budget:
+            selected_vidx = {s[0] for s in selected}
+            remaining = [(c[0], c[1]) for c in seg_candidates
+                         if c[0] not in selected_vidx and c[1] >= blur_floor]
+            need = budget - len(selected)
+            if remaining and need > 0:
+                step = max(1, len(remaining) // need)
+                for k in range(0, len(remaining), step):
+                    if len(selected) >= budget:
+                        break
+                    selected.append(remaining[k])
+
+        # Sort by video frame index within segment
+        selected.sort(key=lambda x: x[0])
+
+        seg_label = f"Seg {seg_i} ({stype})"
+        print(f"  {seg_label}: selected {len(selected)}/{budget} frames")
+        for vid_idx, bscore in selected:
+            t = vid_idx / video_fps
+            print(f"    frame {vid_idx:06d}  t={t:5.1f}s  blur={bscore:.1f}")
+
+        all_selected.extend(selected)
+
+    # Sort all selected by video frame index
+    all_selected.sort(key=lambda x: x[0])
+
+    # Final trim (safety)
+    if len(all_selected) > max_frames:
+        indices = np.round(np.linspace(0, len(all_selected) - 1, max_frames)).astype(int)
+        all_selected = [all_selected[i] for i in indices]
+
+    print(f"\n  Total selected: {len(all_selected)} frames")
+
+    # ── Save ─────────────────────────────────────────────────────────────
+    saved = _save_selected(cap, all_selected, output_base_dir)
+
+    cap.release()
+    print(f"\nResult : {saved} saved (adaptive V2) from {len(candidates)} candidates")
+    if saved < 10:
+        print(f"  [WARN] Only {saved} frames — MASt3R needs >= 10.")
+    return saved
+
+
 # ── Shared save logic ───────────────────────────────────────────────────────
 
 def _save_selected(cap, selected, output_base_dir):
@@ -318,7 +552,9 @@ def main():
     parser.add_argument("--blur",       type=float, default=None)
     parser.add_argument("--no_preview", action="store_true")
     parser.add_argument("--adaptive",   action="store_true",
-                        help="Enable adaptive ORB-based frame extraction")
+                        help="Enable adaptive ORB-based frame extraction (V1)")
+    parser.add_argument("--adaptive_v2", action="store_true",
+                        help="Enable two-pass budget-based adaptive extraction (V2)")
     parser.add_argument("--min_matches", type=int, default=None,
                         help="ORB match threshold for adaptive mode (default: 80)")
     parser.add_argument("--sample_fps", type=float, default=None,
@@ -335,8 +571,13 @@ def main():
     blur_threshold = args.blur       or cfg_float(cfg, "blur_threshold")
 
     adaptive = args.adaptive
-    if not adaptive:
-        adaptive = cfg.get("adaptive_extraction", "").strip().lower() in ("true", "1", "yes")
+    adaptive_v2 = args.adaptive_v2
+    if not adaptive and not adaptive_v2:
+        mode = cfg.get("adaptive_extraction", "").strip().lower()
+        if mode in ("v2",):
+            adaptive_v2 = True
+        elif mode in ("true", "1", "yes"):
+            adaptive = True
 
     video_source = cfg.get("video_source", "").strip()
     if not video_source:
@@ -354,7 +595,12 @@ def main():
 
     frames_dir = str(paths["frames_dir"])
 
-    if adaptive:
+    if adaptive_v2:
+        min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
+        sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
+        saved = extract_frames_adaptive_v2(video_path, frames_dir, max_frames,
+                                           blur_threshold, min_matches, sample_fps)
+    elif adaptive:
         min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
         sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
         saved = extract_frames_adaptive(video_path, frames_dir, max_frames,

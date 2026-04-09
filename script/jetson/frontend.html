@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>OAK-D Capture Control</title>
+<style>
+  :root {
+    --bg: #1a1a2e; --surface: #16213e; --accent: #0f3460;
+    --green: #2ecc71; --red: #e74c3c; --yellow: #f39c12; --blue: #3498db;
+    --text: #ecf0f1; --muted: #95a5a6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    background: var(--bg); color: var(--text);
+    padding: 12px; max-width: 480px; margin: 0 auto;
+  }
+  h1 { font-size: 1.3rem; text-align: center; padding: 8px 0 12px; }
+  h2 { font-size: 1rem; color: var(--muted); margin-bottom: 8px; }
+
+  .panel {
+    background: var(--surface); border-radius: 10px;
+    padding: 14px; margin-bottom: 12px;
+  }
+
+  /* Inputs */
+  .input-row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .input-group { flex: 1; min-width: 90px; }
+  .input-group label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 2px; }
+  .input-group input, .input-group select {
+    width: 100%; padding: 8px; border-radius: 6px;
+    border: 1px solid var(--accent); background: var(--bg); color: var(--text);
+    font-size: 1rem;
+  }
+
+  /* Buttons */
+  .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    flex: 1; min-width: 100px; min-height: 48px;
+    border: none; border-radius: 8px; font-size: 1rem; font-weight: 600;
+    cursor: pointer; color: #fff; transition: opacity 0.2s;
+  }
+  .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+  .btn:active:not(:disabled) { opacity: 0.7; }
+  .btn-start { background: var(--green); }
+  .btn-pause { background: var(--yellow); color: #222; }
+  .btn-resume { background: var(--blue); }
+  .btn-stop { background: var(--red); }
+  .btn-secondary { background: var(--accent); }
+
+  /* Progress */
+  .progress-wrap {
+    background: var(--bg); border-radius: 6px; height: 22px;
+    overflow: hidden; margin: 6px 0;
+  }
+  .progress-bar {
+    height: 100%; background: var(--green); transition: width 0.3s;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 0.75rem; font-weight: 600; min-width: 30px;
+  }
+  .disk-bar .progress-bar { background: var(--blue); }
+
+  .badge {
+    display: inline-block; padding: 3px 10px; border-radius: 12px;
+    font-size: 0.8rem; font-weight: 700; margin-bottom: 6px;
+  }
+  .badge-idle { background: var(--muted); }
+  .badge-running { background: var(--green); color: #222; }
+  .badge-paused { background: var(--yellow); color: #222; }
+  .badge-countdown { background: var(--blue); }
+
+  .stat-text { font-size: 0.85rem; color: var(--muted); }
+  .countdown-text { font-size: 1.2rem; font-weight: 700; color: var(--yellow); text-align: center; margin: 6px 0; }
+
+  /* Preview */
+  #previewImg {
+    max-width: 100%; border-radius: 6px; margin-top: 8px; display: none;
+  }
+  #previewTime { font-size: 0.75rem; color: var(--muted); margin-top: 4px; }
+
+  /* Experiments */
+  .exp-list { max-height: 300px; overflow-y: auto; }
+  .exp-item {
+    background: var(--bg); border-radius: 6px; padding: 8px 10px; margin-top: 6px;
+    font-size: 0.85rem;
+  }
+  .exp-item strong { color: var(--blue); }
+
+  /* Toast */
+  #toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    background: var(--red); color: #fff; padding: 10px 20px; border-radius: 8px;
+    font-size: 0.9rem; display: none; z-index: 999; max-width: 90%;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+
+<h1>OAK-D Capture Control</h1>
+
+<!-- Capture Controls -->
+<div class="panel">
+  <h2>Capture Settings</h2>
+  <div class="input-row">
+    <div class="input-group" style="min-width:140px;">
+      <label>Mode</label>
+      <select id="captureMode" onchange="toggleMode()">
+        <option value="fixed">Fixed Rate</option>
+        <option value="adaptive">Adaptive (VPU)</option>
+      </select>
+    </div>
+    <div class="input-group">
+      <label>Max Frames (0=∞)</label>
+      <input type="number" id="maxFrames" value="0" min="0" max="9999">
+    </div>
+    <div class="input-group">
+      <label>Delay (s)</label>
+      <input type="number" id="delay" value="0" min="0" max="60">
+    </div>
+    <div class="input-group">
+      <label>HW FPS</label>
+      <input type="number" id="hwFps" value="30" min="1" max="60">
+    </div>
+  </div>
+  <!-- Fixed mode params -->
+  <div id="fixedParams" class="input-row">
+    <div class="input-group">
+      <label>Save FPS</label>
+      <input type="number" id="saveFps" value="2" min="1" max="30">
+    </div>
+  </div>
+  <!-- Adaptive mode params -->
+  <div id="adaptiveParams" class="input-row" style="display:none;">
+    <div class="input-group">
+      <label>Motion Thresh (px)</label>
+      <input type="number" id="motionThreshold" value="10" min="1" max="100" step="0.5">
+    </div>
+    <div class="input-group">
+      <label>Min FPS</label>
+      <input type="number" id="minSaveFps" value="1" min="1" max="10">
+    </div>
+    <div class="input-group">
+      <label>Max FPS</label>
+      <input type="number" id="maxSaveFps" value="8" min="1" max="30">
+    </div>
+  </div>
+  <div id="segmentParams" class="input-row" style="display:none;">
+    <div class="input-group">
+      <label>Segment Size</label>
+      <input type="number" id="segmentSize" value="45" min="10" max="60">
+    </div>
+    <div class="input-group">
+      <label>Overlap Frames</label>
+      <input type="number" id="overlapFrames" value="5" min="1" max="15">
+    </div>
+  </div>
+  <div class="btn-row">
+    <button class="btn btn-start" id="btnStart" onclick="startCapture()">&#9654; Start</button>
+    <button class="btn btn-pause" id="btnPause" onclick="pauseCapture()" disabled>&#9208; Pause</button>
+    <button class="btn btn-resume" id="btnResume" onclick="resumeCapture()" disabled>&#9654; Resume</button>
+    <button class="btn btn-stop" id="btnStop" onclick="stopCapture()" disabled>&#9209; Stop</button>
+  </div>
+</div>
+
+<!-- Status -->
+<div class="panel">
+  <h2>Status</h2>
+  <span class="badge badge-idle" id="statusBadge">IDLE</span>
+  <div id="countdownText" class="countdown-text" style="display:none;"></div>
+  <div class="progress-wrap">
+    <div class="progress-bar" id="frameBar" style="width:0%">0%</div>
+  </div>
+  <div class="stat-text" id="frameText">0 / 0 frames</div>
+  <div class="progress-wrap disk-bar" style="margin-top:10px;">
+    <div class="progress-bar" id="diskBar" style="width:0%">0%</div>
+  </div>
+  <div class="stat-text" id="diskText">-- GB free of -- GB</div>
+</div>
+
+<!-- Preview -->
+<div class="panel">
+  <h2>Preview</h2>
+  <button class="btn btn-secondary" onclick="loadPreview()" style="width:100%">&#128269; Load Latest Preview</button>
+  <img id="previewImg" alt="preview">
+  <div id="previewTime"></div>
+</div>
+
+<!-- Experiments -->
+<div class="panel">
+  <h2>Experiments</h2>
+  <button class="btn btn-secondary" onclick="loadExperiments()" style="width:100%">&#128193; List Experiments</button>
+  <div class="exp-list" id="expList"></div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const API = '';  // same origin
+
+function getAuth() {
+  // Browser caches Basic auth after first prompt via 401 challenge
+  return {};
+}
+
+async function api(method, path, params) {
+  let url = API + path;
+  if (params) {
+    url += '?' + new URLSearchParams(params).toString();
+  }
+  try {
+    const res = await fetch(url, { method });
+    if (res.status === 401) {
+      // Force re-auth
+      location.reload();
+      return null;
+    }
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      showToast(err.detail || 'Error');
+      return null;
+    }
+    return res;
+  } catch (e) {
+    showToast('Network error: ' + e.message);
+    return null;
+  }
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  setTimeout(() => t.style.display = 'none', 3000);
+}
+
+function toggleMode() {
+  const mode = document.getElementById('captureMode').value;
+  const isAdaptive = mode === 'adaptive';
+  document.getElementById('fixedParams').style.display = isAdaptive ? 'none' : 'flex';
+  document.getElementById('adaptiveParams').style.display = isAdaptive ? 'flex' : 'none';
+  document.getElementById('segmentParams').style.display = isAdaptive ? 'flex' : 'none';
+}
+
+// ── Controls ──
+async function startCapture() {
+  const mode = document.getElementById('captureMode').value;
+  const params = {
+    mode: mode,
+    max_frames: document.getElementById('maxFrames').value,
+    delay: document.getElementById('delay').value,
+    fps: document.getElementById('hwFps').value,
+  };
+  if (mode === 'fixed') {
+    params.save_fps = document.getElementById('saveFps').value;
+  } else {
+    params.motion_threshold = document.getElementById('motionThreshold').value;
+    params.min_save_fps = document.getElementById('minSaveFps').value;
+    params.max_save_fps = document.getElementById('maxSaveFps').value;
+    params.segment_size = document.getElementById('segmentSize').value;
+    params.overlap_frames = document.getElementById('overlapFrames').value;
+  }
+  await api('POST', '/capture/start', params);
+}
+
+async function pauseCapture() { await api('POST', '/capture/pause'); }
+async function resumeCapture() { await api('POST', '/capture/resume'); }
+async function stopCapture() { await api('POST', '/capture/stop'); }
+
+// ── Status polling ──
+async function pollStatus() {
+  const res = await api('GET', '/capture/status');
+  if (!res) return;
+  const s = await res.json();
+
+  // Badge
+  const badge = document.getElementById('statusBadge');
+  badge.textContent = s.status;
+  badge.className = 'badge badge-' + s.status.toLowerCase();
+
+  // Countdown
+  const cd = document.getElementById('countdownText');
+  if (s.countdown_remaining > 0) {
+    cd.style.display = 'block';
+    cd.textContent = 'Starting in ' + s.countdown_remaining + 's...';
+  } else {
+    cd.style.display = 'none';
+  }
+
+  // Frame progress
+  const total = s.total_frames || 1;
+  const pct = Math.round((s.completed_frames / total) * 100);
+  document.getElementById('frameBar').style.width = pct + '%';
+  document.getElementById('frameBar').textContent = pct + '%';
+  document.getElementById('frameText').textContent =
+    s.completed_frames + ' / ' + s.total_frames + ' frames';
+
+  // Disk
+  const diskPct = Math.round((s.disk_used_gb / s.disk_total_gb) * 100);
+  document.getElementById('diskBar').style.width = diskPct + '%';
+  document.getElementById('diskBar').textContent = diskPct + '%';
+  document.getElementById('diskText').textContent =
+    s.disk_free_gb + ' GB free of ' + s.disk_total_gb + ' GB';
+
+  // Button states
+  const running = s.is_running;
+  const paused = s.is_paused;
+  document.getElementById('btnStart').disabled = running;
+  document.getElementById('btnPause').disabled = !running || paused;
+  document.getElementById('btnResume').disabled = !paused;
+  document.getElementById('btnStop').disabled = !running;
+
+  // Disable inputs while running
+  ['saveFps', 'maxFrames', 'delay', 'hwFps'].forEach(id => {
+    document.getElementById(id).disabled = running;
+  });
+}
+
+setInterval(pollStatus, 2000);
+pollStatus();
+
+// ── Preview ──
+async function loadPreview() {
+  const img = document.getElementById('previewImg');
+  // Use fetch to handle 401/404 gracefully
+  try {
+    const res = await fetch(API + '/preview/latest');
+    if (res.status === 401) { location.reload(); return; }
+    if (!res.ok) {
+      showToast('No preview available');
+      return;
+    }
+    const blob = await res.blob();
+    img.src = URL.createObjectURL(blob);
+    img.style.display = 'block';
+    document.getElementById('previewTime').textContent =
+      'Loaded at ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    showToast('Preview error: ' + e.message);
+  }
+}
+
+// ── Experiments ──
+async function loadExperiments() {
+  const res = await api('GET', '/experiments');
+  if (!res) return;
+  const exps = await res.json();
+  const el = document.getElementById('expList');
+  if (exps.length === 0) {
+    el.innerHTML = '<div class="exp-item">No experiments found</div>';
+    return;
+  }
+  el.innerHTML = exps.map(e =>
+    `<div class="exp-item">
+      <strong>${e.name}</strong><br>
+      ${e.created.split('T')[0]} &middot; ${e.file_count} files &middot; ${e.size_mb} MB
+    </div>`
+  ).join('');
+}
+</script>
+</body>
+</html>

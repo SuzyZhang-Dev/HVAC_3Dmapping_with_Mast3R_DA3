@@ -1,0 +1,87 @@
+# ============================================================================
+# OAK-D Capture API — systemd service
+# ============================================================================
+#
+# ── Setup (run once on Jetson) ──────────────────────────────────────────────
+#
+# 1. Network — choose ONE of the two options:
+#
+#    ── Option A: Jetson creates its own WiFi hotspot (RECOMMENDED) ──────
+#    Any phone can connect directly, no pre-configuration needed.
+#
+#      sudo nmcli device wifi hotspot \
+#        ifname wlan0 \
+#        ssid "iml" \
+#        password "iml2026"
+#
+#    Make it persistent across reboots:
+#      sudo nmcli connection modify Hotspot \
+#        connection.autoconnect yes \
+#        connection.autoconnect-priority 100
+#
+#    Jetson IP is fixed at 10.42.0.1. Access UI at:
+#      http://10.42.0.1:8000
+#
+#    NOTE: No internet access in AP mode (not needed for capture).
+#
+#    ── Option B: Jetson connects to phone hotspot (STA mode) ───────────
+#    Use this if you need internet on Jetson during capture.
+#
+#      sudo nmcli device wifi connect "HOTSPOT_NAME" password "PASSWORD"
+#      sudo nmcli connection modify "HOTSPOT_NAME" connection.autoconnect yes
+#
+#    Optional fixed IP (so the address never changes):
+#      # iPhone hotspot: 172.20.10.x/28, gateway 172.20.10.1
+#      # Android hotspot: 192.168.43.x/24, gateway 192.168.43.1
+#      sudo nmcli connection modify "HOTSPOT_NAME" \
+#        ipv4.method manual \
+#        ipv4.addresses 172.20.10.100/28 \
+#        ipv4.gateway 172.20.10.1
+#
+#    Access UI at http://172.20.10.100:8000
+#
+#    To add multiple hotspots (different team members):
+#      sudo nmcli device wifi connect "HOTSPOT_A" password "PASS_A"
+#      sudo nmcli device wifi connect "HOTSPOT_B" password "PASS_B"
+#    NetworkManager auto-connects whichever is available.
+#
+# 2. Deploy files to Jetson:
+#
+#      scp -r jetson/ iml@<jetson-ip>:/home/iml/jetson_capture_api/
+#
+# 3. Install Python dependencies:
+#
+#      cd /home/iml/jetson_capture_api
+#      cp .env.example .env
+#      pip install -r requirements.txt
+#
+# 4. Install and enable this service:
+#
+#      sudo cp oakd-capture-api.service /etc/systemd/system/
+#      sudo systemctl daemon-reload
+#      sudo systemctl enable oakd-capture-api
+#      sudo systemctl start oakd-capture-api
+#
+# ── Useful commands ─────────────────────────────────────────────────────────
+#
+#      sudo systemctl status oakd-capture-api     # check status
+#      sudo systemctl restart oakd-capture-api    # restart
+#      journalctl -u oakd-capture-api -f          # live logs
+#
+# ============================================================================
+
+[Unit]
+Description=OAK-D Capture API (FastAPI)
+After=network.target
+
+[Service]
+Type=simple
+User=iml
+WorkingDirectory=/home/iml/jetson_capture_api
+EnvironmentFile=/home/iml/jetson_capture_api/.env
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
