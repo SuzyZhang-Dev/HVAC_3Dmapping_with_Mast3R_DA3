@@ -18,6 +18,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -129,7 +130,8 @@ def extract_frames_fixed(video_path, output_base_dir, fps, max_frames, blur_thre
         selected = selected[:max_frames]
 
     # Pass 3: read and save selected frames
-    saved = _save_selected(cap,selected, output_base_dir)
+    saved = _save_selected(cap, selected, output_base_dir,
+                           video_fps=video_fps, round_num=1, method_map=None)
 
     cap.release()
     print(f"\nResult : {saved} saved from {len(candidates)} candidates")
@@ -253,7 +255,8 @@ def extract_frames_adaptive(video_path, output_base_dir, max_frames,
         print(f"  Trimmed to {max_frames} (budget limit)")
 
     # Pass 3: read and save
-    saved = _save_selected(cap, selected, output_base_dir)
+    saved = _save_selected(cap, selected, output_base_dir,
+                           video_fps=video_fps, round_num=1, method_map=None)
 
     cap.release()
     print(f"\nResult : {saved} saved (adaptive) from {len(candidates)} candidates")
@@ -486,7 +489,8 @@ def extract_frames_adaptive_v2(video_path, output_base_dir, max_frames,
     print(f"\n  Total selected: {len(all_selected)} frames")
 
     # ── Save ─────────────────────────────────────────────────────────────
-    saved = _save_selected(cap, all_selected, output_base_dir)
+    saved = _save_selected(cap, all_selected, output_base_dir,
+                           video_fps=video_fps, round_num=1, method_map=None)
 
     cap.release()
     print(f"\nResult : {saved} saved (adaptive V2) from {len(candidates)} candidates")
@@ -497,15 +501,33 @@ def extract_frames_adaptive_v2(video_path, output_base_dir, max_frames,
 
 # ── Shared save logic ───────────────────────────────────────────────────────
 
-def _save_selected(cap, selected, output_base_dir):
-    """Read selected video frames by index and save to FrameBundle dirs."""
+def _save_selected(cap, selected, output_base_dir, video_fps=None,
+                   round_num=1, method_map=None):
+    """Read selected video frames by index and save to FrameBundle dirs.
+
+    Also writes frame_map.json with orig_idx, time, blur, round, and method
+    for each saved frame, enabling traceability back to the source video.
+
+    Parameters
+    ----------
+    selected     : list of (video_frame_idx, blur_score)
+    video_fps    : float — needed for time_s calculation (optional)
+    round_num    : int — extraction round (1 = initial, 2 = force_frames, ...)
+    method_map   : dict {video_frame_idx: method_str} — per-frame extraction
+                   method label. Frames not in this dict default to the round's
+                   primary method.
+    """
     saved = 0
+    frame_map = {}
+    default_method = "adaptive" if round_num == 1 else "force"
+
     for vid_idx, score in selected:
         cap.set(cv2.CAP_PROP_POS_FRAMES, vid_idx)
         ret, frame = cap.read()
         if not ret:
             continue
-        bundle_dir = Path(output_base_dir) / f"frame_{saved:06d}"
+        bundle_name = f"frame_{saved:06d}"
+        bundle_dir  = Path(output_base_dir) / bundle_name
         bundle_dir.mkdir(parents=True, exist_ok=True)
         out_path = bundle_dir / "rgb.jpg"
         h, w = frame.shape[:2]
@@ -514,8 +536,32 @@ def _save_selected(cap, selected, output_base_dir):
             frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
         cv2.imwrite(str(out_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
         print(f"  [save] frame {vid_idx:06d}  blur={score:.1f}  "
-              f"→ frame_{saved:06d}/rgb.jpg")
+              f"→ {bundle_name}/rgb.jpg")
+
+        method = (method_map or {}).get(vid_idx, default_method)
+        frame_map[bundle_name] = {
+            "orig_idx": vid_idx,
+            "time_s":   round(vid_idx / video_fps, 2) if video_fps else None,
+            "blur":     round(score, 2),
+            "round":    round_num,
+            "method":   method,
+        }
         saved += 1
+
+    # Write frame_map.json
+    map_path = Path(output_base_dir) / "frame_map.json"
+
+    # Backup previous round's map if it exists
+    if map_path.exists():
+        prev = json.loads(map_path.read_text())
+        prev_round = max((v.get("round", 1) for v in prev.values()), default=1)
+        backup = map_path.with_name(f"frame_map_round{prev_round}.json")
+        map_path.rename(backup)
+        print(f"  Backed up previous frame_map → {backup.name}")
+
+    map_path.write_text(json.dumps(frame_map, indent=2))
+    print(f"  frame_map.json → {map_path}  ({saved} entries)")
+
     return saved
 
 
@@ -544,6 +590,144 @@ def make_contact_sheet(frames_dir, out_path, cols=8, thumb=120):
     print(f"Contact sheet → {out_path}")
 
 
+# ── Force-insert frames (iterative refinement, round 2+) ─────────────────
+
+def force_insert_frames(video_path, frames_dir, force_indices):
+    """Insert forced frames into an existing frame set and re-save all.
+
+    Reads the previous round's frame_map.json, merges in the forced frames,
+    sorts by original video index, clears the frames/ directory, and re-saves
+    everything with contiguous numbering.
+
+    Parameters
+    ----------
+    video_path    : str — path to the source video
+    frames_dir    : str — path to frames/ directory
+    force_indices : list[int] — original video frame indices to force-insert
+    """
+    frames_path = Path(frames_dir)
+    map_path    = frames_path / "frame_map.json"
+
+    if not map_path.exists():
+        print(f"[ERROR] frame_map.json not found in {frames_dir}")
+        print(f"        Run an initial extraction first (adaptive or fixed).")
+        sys.exit(1)
+
+    prev_map = json.loads(map_path.read_text())
+    prev_round = max((v.get("round", 1) for v in prev_map.values()), default=1)
+    new_round  = prev_round + 1
+
+    # Collect existing frames as (orig_idx, blur, round, method)
+    existing = []
+    for bundle_name, info in prev_map.items():
+        existing.append((info["orig_idx"], info["blur"], info["round"], info["method"]))
+
+    existing_set = {e[0] for e in existing}
+
+    # Filter out duplicates
+    new_indices = [idx for idx in force_indices if idx not in existing_set]
+    if not new_indices:
+        print(f"[WARN] All forced frames already exist. Nothing to insert.")
+        return len(existing)
+
+    print(f"\n{'='*60}")
+    print(f"Force-insert round {new_round}")
+    print(f"  Existing frames : {len(existing)}")
+    print(f"  Forced (new)    : {len(new_indices)}  {new_indices}")
+    print(f"  Total after merge: {len(existing) + len(new_indices)}")
+    print(f"{'='*60}")
+
+    # Read forced frames from video and compute blur
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        print(f"[ERROR] Cannot open: {video_path}")
+        sys.exit(1)
+
+    video_fps = cap.get(cv2.CAP_PROP_FPS)
+    forced_entries = []
+    for vid_idx in new_indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, vid_idx)
+        ret, frame = cap.read()
+        if not ret:
+            print(f"  [WARN] Could not read frame {vid_idx} — skipping")
+            continue
+        score = blur_score(frame)
+        forced_entries.append((vid_idx, score, new_round, "force"))
+        print(f"  [force] frame {vid_idx:06d}  blur={score:.1f}")
+
+    cap.release()
+
+    if not forced_entries:
+        print(f"[ERROR] No forced frames could be read from video.")
+        return len(existing)
+
+    # Merge and sort by orig_idx
+    all_entries = existing + forced_entries
+    all_entries.sort(key=lambda e: e[0])
+
+    # Build merged selected list for _save_selected
+    merged_selected = [(e[0], e[1]) for e in all_entries]
+    method_map = {e[0]: e[3] for e in all_entries}
+
+    # Track round per frame
+    round_map = {e[0]: e[2] for e in all_entries}
+
+    # Clear existing frame directories
+    import shutil
+    for d in sorted(frames_path.iterdir()):
+        if d.is_dir() and d.name.startswith("frame_"):
+            shutil.rmtree(d)
+
+    # Re-save all frames
+    cap = cv2.VideoCapture(video_path)
+    video_fps = cap.get(cv2.CAP_PROP_FPS)
+
+    saved = 0
+    frame_map = {}
+    for vid_idx, bscore in merged_selected:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, vid_idx)
+        ret, frame = cap.read()
+        if not ret:
+            continue
+        bundle_name = f"frame_{saved:06d}"
+        bundle_dir  = frames_path / bundle_name
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        out_path = bundle_dir / "rgb.jpg"
+        h, w = frame.shape[:2]
+        if max(h, w) > 1920:
+            scale = 1920 / max(h, w)
+            frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+        cv2.imwrite(str(out_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+        r = round_map.get(vid_idx, new_round)
+        m = method_map.get(vid_idx, "force")
+        tag = " [NEW]" if vid_idx in new_indices else ""
+        print(f"  [save] frame {vid_idx:06d}  blur={bscore:.1f}  "
+              f"→ {bundle_name}/rgb.jpg  round={r}{tag}")
+
+        frame_map[bundle_name] = {
+            "orig_idx": vid_idx,
+            "time_s":   round(vid_idx / video_fps, 2),
+            "blur":     round(bscore, 2),
+            "round":    r,
+            "method":   m,
+        }
+        saved += 1
+
+    cap.release()
+
+    # Backup previous map, write new one
+    backup = map_path.with_name(f"frame_map_round{prev_round}.json")
+    if map_path.exists():
+        import shutil as sh
+        sh.copy2(str(map_path), str(backup))
+        print(f"  Backed up previous frame_map → {backup.name}")
+    map_path.write_text(json.dumps(frame_map, indent=2))
+    print(f"  frame_map.json → {map_path}  ({saved} entries)")
+
+    return saved
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp_dir",    required=True)
@@ -559,25 +743,16 @@ def main():
                         help="ORB match threshold for adaptive mode (default: 80)")
     parser.add_argument("--sample_fps", type=float, default=None,
                         help="Internal candidate sampling rate for adaptive mode (default: 8)")
+    parser.add_argument("--force_frames", type=str, default=None,
+                        help="Comma-separated original video frame indices to force-insert "
+                             "(e.g. --force_frames 270,276,282). Requires a previous "
+                             "extraction round with frame_map.json.")
     args = parser.parse_args()
 
     cfg   = load_config(args.exp_dir)
     paths = get_paths(args.exp_dir)
     validate_config(cfg, "extract")
     print_config(cfg)
-
-    fps            = args.fps        or cfg_float(cfg, "extract_fps")
-    max_frames     = args.max_frames or cfg_int(cfg,   "extract_max_frames")
-    blur_threshold = args.blur       or cfg_float(cfg, "blur_threshold")
-
-    adaptive = args.adaptive
-    adaptive_v2 = args.adaptive_v2
-    if not adaptive and not adaptive_v2:
-        mode = cfg.get("adaptive_extraction", "").strip().lower()
-        if mode in ("v2",):
-            adaptive_v2 = True
-        elif mode in ("true", "1", "yes"):
-            adaptive = True
 
     video_source = cfg.get("video_source", "").strip()
     if not video_source:
@@ -595,19 +770,38 @@ def main():
 
     frames_dir = str(paths["frames_dir"])
 
-    if adaptive_v2:
-        min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
-        sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
-        saved = extract_frames_adaptive_v2(video_path, frames_dir, max_frames,
-                                           blur_threshold, min_matches, sample_fps)
-    elif adaptive:
-        min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
-        sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
-        saved = extract_frames_adaptive(video_path, frames_dir, max_frames,
-                                        blur_threshold, min_matches, sample_fps)
+    # ── Force-insert mode (round 2+) ─────────────────────────────────────
+    if args.force_frames:
+        force_indices = [int(x.strip()) for x in args.force_frames.split(",")]
+        saved = force_insert_frames(video_path, frames_dir, force_indices)
     else:
-        saved = extract_frames_fixed(video_path, frames_dir, fps, max_frames,
-                                     blur_threshold)
+        # ── Normal extraction (round 1) ──────────────────────────────────
+        fps            = args.fps        or cfg_float(cfg, "extract_fps")
+        max_frames     = args.max_frames or cfg_int(cfg,   "extract_max_frames")
+        blur_threshold = args.blur       or cfg_float(cfg, "blur_threshold")
+
+        adaptive = args.adaptive
+        adaptive_v2 = args.adaptive_v2
+        if not adaptive and not adaptive_v2:
+            mode = cfg.get("adaptive_extraction", "").strip().lower()
+            if mode in ("v2",):
+                adaptive_v2 = True
+            elif mode in ("true", "1", "yes"):
+                adaptive = True
+
+        if adaptive_v2:
+            min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
+            sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
+            saved = extract_frames_adaptive_v2(video_path, frames_dir, max_frames,
+                                               blur_threshold, min_matches, sample_fps)
+        elif adaptive:
+            min_matches = args.min_matches or int(cfg.get("orb_min_matches", "80"))
+            sample_fps  = args.sample_fps  or float(cfg.get("adaptive_sample_fps", "8"))
+            saved = extract_frames_adaptive(video_path, frames_dir, max_frames,
+                                            blur_threshold, min_matches, sample_fps)
+        else:
+            saved = extract_frames_fixed(video_path, frames_dir, fps, max_frames,
+                                         blur_threshold)
 
     print(f"\n{'='*50}")
     print(f"Saved {saved} frames  →  {frames_dir}/frame_NNNNNN/rgb.jpg")

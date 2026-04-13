@@ -110,7 +110,7 @@ def main():
         device=DEVICE,
         opt_depth=('depth' in OPTIM_LEVEL),
         shared_intrinsics=SHARED_INTRINSICS,
-        matching_conf_thr=0.0,
+        matching_conf_thr=cfg_float(cfg, "mast3r_matching_conf_thr")
     )
     pose_time = time.time() - t0
     print(f"sparse_global_alignment done in {pose_time:.1f}s")

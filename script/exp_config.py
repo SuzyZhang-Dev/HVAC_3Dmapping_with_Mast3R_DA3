@@ -42,6 +42,7 @@ DEFAULTS = {
     "mast3r_niter2"           : "300",
     "mast3r_min_conf_thr"     : "1.5",
     "mast3r_shared_intrinsics": "false",
+    "mast3r_matching_conf_thr" : "0.0",
 
     # DA3
     "da3_model"               : "DA3-SMALL",
