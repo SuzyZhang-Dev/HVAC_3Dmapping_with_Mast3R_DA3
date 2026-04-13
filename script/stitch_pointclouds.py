@@ -4,17 +4,17 @@ stitch_pointclouds.py
 ---------------------
 Stitch multiple segment point clouds into a single merged point cloud.
 
-Reads the segments.json manifest produced by capture_adaptive.py, loads each
-segment's dense_pointcloud.ply (produced by back_projection.py), and aligns
-them sequentially using ICP registration on the overlapping frames.
+Supports two source modes:
+  - OAK-D capture (capture_adaptive.py): overlap is defined by copied frames,
+    so the last N / first N frames of adjacent segments are the overlap region.
+  - Video segmentation (segment_video.py): overlap is defined by time ranges,
+    so frame_map.json timestamps are used to identify which frames fall in
+    the overlapping time window.
 
 Algorithm:
   1. Load all segment point clouds.
   2. For each consecutive pair (seg_i, seg_i+1):
-     a. Extract the overlap region: the last `overlap_frames` from seg_i
-        and the first `overlap_frames` from seg_i+1 share the same physical
-        scene. Their individual back-projected point clouds serve as source
-        and target for ICP.
+     a. Extract the overlap region (mode-dependent, see above).
      b. Run coarse alignment (FPFH feature matching) then fine ICP.
      c. Accumulate the transformation chain.
   3. Transform each segment's full point cloud into the coordinate frame
@@ -41,6 +41,53 @@ from pathlib import Path
 
 import numpy as np
 import open3d as o3d
+
+
+def find_overlap_frames_by_time(exp_dir: Path, time_start: float,
+                                time_end: float) -> list[int]:
+    """
+    Find frame indices whose video timestamp falls within [time_start, time_end].
+
+    frame_map.json is a dict keyed by bundle name (e.g. "frame_000003") with
+    fields: orig_idx, time_s (seconds in the *trimmed* clip), blur, round, method.
+
+    To map clip-local time back to original video time we read segment_range
+    from config.txt (e.g. "0:30-1:15") and add the segment start offset.
+    """
+    frame_map_path = exp_dir / "frames" / "frame_map.json"
+    if not frame_map_path.exists():
+        return []
+
+    with open(frame_map_path) as f:
+        frame_map = json.load(f)  # dict: {"frame_000000": {...}, ...}
+
+    # Read segment start time from config to convert clip-local time to
+    # original video time: original_time = clip_time + segment_start
+    config_path = exp_dir / "config.txt"
+    seg_start = 0.0
+    if config_path.exists():
+        with open(config_path) as f:
+            for line in f:
+                if "segment_range" in line:
+                    val = line.partition(":")[2].strip()
+                    range_start = val.split("-")[0].strip()
+                    parts = range_start.split(":")
+                    if len(parts) == 2:
+                        seg_start = int(parts[0]) * 60 + int(parts[1])
+                    break
+
+    indices = []
+    for bundle_name, entry in sorted(frame_map.items()):
+        clip_time = entry.get("time_s", 0.0)
+        if clip_time is None:
+            continue
+        original_time = clip_time + seg_start
+        if time_start <= original_time <= time_end:
+            # Extract frame index from bundle name "frame_000003" -> 3
+            idx = int(bundle_name.split("_")[1])
+            indices.append(idx)
+
+    return indices
 
 
 def load_segment_cloud(exp_dir: Path) -> o3d.geometry.PointCloud:
@@ -132,6 +179,59 @@ def load_overlap_cloud(exp_dir: Path, frame_indices: list,
     return pcd
 
 
+def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
+                            tail_indices: list, head_indices: list,
+                            ) -> np.ndarray | None:
+    """
+    Compute initial alignment from MASt3R poses of the overlap frames.
+
+    Each segment has its own arbitrary coordinate system. For the overlap
+    region, seg_i's tail frames and seg_j's head frames observe the same
+    physical scene but are expressed in different coordinate systems.
+
+    We pick the centroid pose from each side and compute:
+        T_init = pose_i_mean @ inv(pose_j_mean)
+
+    This maps seg_j's coordinate system into seg_i's, giving ICP a good
+    starting point without relying on geometric feature matching.
+    """
+    def load_poses(exp_dir, indices):
+        poses_file = exp_dir / "mast3r_output" / "poses.npy"
+        if not poses_file.exists():
+            return None
+        poses = np.load(str(poses_file))
+        valid = [idx for idx in indices if idx < len(poses)]
+        if not valid:
+            return None
+        return np.array([poses[idx] for idx in valid])
+
+    poses_i = load_poses(seg_i_dir, tail_indices)
+    poses_j = load_poses(seg_j_dir, head_indices)
+
+    if poses_i is None or poses_j is None:
+        return None
+
+    # Average translation and use the middle frame's rotation as representative
+    t_i_mean = poses_i[:, :3, 3].mean(axis=0)
+    t_j_mean = poses_j[:, :3, 3].mean(axis=0)
+    R_i = poses_i[len(poses_i) // 2, :3, :3]
+    R_j = poses_j[len(poses_j) // 2, :3, :3]
+
+    # Build representative poses
+    pose_i = np.eye(4)
+    pose_i[:3, :3] = R_i
+    pose_i[:3, 3] = t_i_mean
+
+    pose_j = np.eye(4)
+    pose_j[:3, :3] = R_j
+    pose_j[:3, 3] = t_j_mean
+
+    # T_init transforms points from seg_j's space into seg_i's space
+    T_init = pose_i @ np.linalg.inv(pose_j)
+
+    return T_init
+
+
 def preprocess_cloud(pcd: o3d.geometry.PointCloud, voxel_size: float):
     """Downsample and compute normals + FPFH features for registration."""
     pcd_down = pcd.voxel_down_sample(voxel_size)
@@ -147,30 +247,37 @@ def preprocess_cloud(pcd: o3d.geometry.PointCloud, voxel_size: float):
 
 def register_pair(source: o3d.geometry.PointCloud,
                   target: o3d.geometry.PointCloud,
-                  voxel_size: float) -> np.ndarray:
+                  voxel_size: float,
+                  init_transform: np.ndarray | None = None) -> np.ndarray:
     """
-    Register source to target using FPFH coarse + ICP fine alignment.
+    Register source to target.
+    - If init_transform is provided (pose-based), skip RANSAC and go straight
+      to ICP refinement.
+    - Otherwise fall back to FPFH + RANSAC coarse alignment, then ICP.
     Returns 4x4 transformation matrix.
     """
-    # Coarse: FPFH feature matching (RANSAC)
-    src_down, src_fpfh = preprocess_cloud(source, voxel_size)
-    tgt_down, tgt_fpfh = preprocess_cloud(target, voxel_size)
+    if init_transform is None:
+        # Coarse: FPFH feature matching (RANSAC)
+        src_down, src_fpfh = preprocess_cloud(source, voxel_size)
+        tgt_down, tgt_fpfh = preprocess_cloud(target, voxel_size)
 
-    print(f"    RANSAC registration (voxel={voxel_size:.4f})...")
-    ransac = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
-        src_down, tgt_down, src_fpfh, tgt_fpfh,
-        mutual_filter=True,
-        max_correspondence_distance=voxel_size * 2.0,
-        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(False),
-        ransac_n=3,
-        checkers=[
-            o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
-            o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(voxel_size * 2.0),
-        ],
-        criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(100000, 0.999),
-    )
-
-    print(f"    RANSAC fitness={ransac.fitness:.4f}  RMSE={ransac.inlier_rmse:.6f}")
+        print(f"    RANSAC registration (voxel={voxel_size:.4f})...")
+        ransac = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
+            src_down, tgt_down, src_fpfh, tgt_fpfh,
+            mutual_filter=True,
+            max_correspondence_distance=voxel_size * 2.0,
+            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(False),
+            ransac_n=3,
+            checkers=[
+                o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(voxel_size * 2.0),
+            ],
+            criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(100000, 0.999),
+        )
+        print(f"    RANSAC fitness={ransac.fitness:.4f}  RMSE={ransac.inlier_rmse:.6f}")
+        init_transform = ransac.transformation
+    else:
+        print(f"    Using pose-based initial alignment (skipping RANSAC)")
 
     # Fine: point-to-plane ICP
     source.estimate_normals(
@@ -184,7 +291,7 @@ def register_pair(source: o3d.geometry.PointCloud,
     icp = o3d.pipelines.registration.registration_icp(
         source, target,
         max_correspondence_distance=voxel_size * 1.0,
-        init=ransac.transformation,
+        init=init_transform,
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
         criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100),
     )
@@ -213,6 +320,11 @@ def main():
     exp_dirs = []
     overlap = args.overlap_frames or 5
 
+    # is_video_session: True when manifest comes from segment_video.py
+    # (has time-based overlap), False for OAK-D capture (frame-count overlap)
+    is_video_session = False
+    manifest = None
+
     if args.session_dir:
         session_dir = Path(args.session_dir)
         manifest_path = session_dir / "segments.json"
@@ -225,6 +337,13 @@ def main():
 
         overlap = args.overlap_frames or manifest.get("overlap_frames", 5)
 
+        # Detect video-segmented session: segment_video.py writes
+        # overlap_with_prev_sec and start_sec/end_sec per segment
+        if manifest["segments"] and "start_sec" in manifest["segments"][0]:
+            is_video_session = True
+
+        all_seg_meta = []  # keep manifest metadata aligned with exp_dirs
+        skipped = []
         for seg in manifest["segments"]:
             exp_dir = Path(seg["exp_dir"])
             if not exp_dir.exists():
@@ -234,11 +353,29 @@ def main():
                 exp_candidates = list(exp_dir.glob("exp_*"))
                 if exp_candidates:
                     exp_dir = exp_candidates[0]
+
+            # Skip segments without a dense point cloud
+            ply_path = exp_dir / "final_output" / "dense_pointcloud.ply"
+            if not ply_path.exists():
+                skipped.append(seg.get("segment_dir", str(exp_dir)))
+                continue
+
             exp_dirs.append(exp_dir)
+            all_seg_meta.append(seg)
+
+        # Update manifest segments to only include ready ones
+        if manifest:
+            manifest["segments"] = all_seg_meta
+
+        if skipped:
+            print(f"[INFO] Skipped {len(skipped)} segments without point clouds: "
+                  + ", ".join(skipped))
 
         output_path = args.output or str(session_dir / "merged_pointcloud.ply")
-        print(f"Session: {session_dir}")
-        print(f"Segments: {len(exp_dirs)}  |  Overlap: {overlap} frames")
+        mode_str = "video-segment" if is_video_session else "oakd-capture"
+        print(f"Session: {session_dir}  ({mode_str})")
+        print(f"Segments: {len(exp_dirs)} ready  |  {len(skipped)} skipped"
+              f"  |  Overlap: {overlap} frames")
 
     elif args.segments:
         exp_dirs = [Path(s) for s in args.segments]
@@ -272,14 +409,43 @@ def main():
         seg_i_dir = exp_dirs[i]
         seg_j_dir = exp_dirs[i + 1]
 
-        # Get frame counts for overlap extraction
-        seg_i_frames_dir = seg_i_dir / "frames"
-        seg_i_count = sum(1 for d in seg_i_frames_dir.iterdir()
-                         if d.is_dir() and d.name.startswith("frame_"))
+        if is_video_session and manifest:
+            # Video segmentation: overlap defined by time ranges
+            # seg_i covers [start_i, end_i], seg_j covers [start_j, end_j]
+            # overlap window = [start_j, end_i]
+            seg_i_meta = manifest["segments"][i]
+            seg_j_meta = manifest["segments"][i + 1]
+            overlap_start = seg_j_meta["start_sec"]
+            overlap_end = seg_i_meta["end_sec"]
 
-        # Overlap frames: last N from seg_i, first N from seg_i+1
-        tail_indices = list(range(max(0, seg_i_count - overlap), seg_i_count))
-        head_indices = list(range(0, overlap))
+            tail_indices = find_overlap_frames_by_time(
+                seg_i_dir, overlap_start, overlap_end)
+            head_indices = find_overlap_frames_by_time(
+                seg_j_dir, overlap_start, overlap_end)
+
+            overlap_dur = overlap_end - overlap_start
+            print(f"  Overlap window: {overlap_start:.0f}s - {overlap_end:.0f}s"
+                  f" ({overlap_dur:.0f}s)")
+            print(f"  Matched frames: seg_{i}={len(tail_indices)}"
+                  f"  seg_{i+1}={len(head_indices)}")
+
+            if not tail_indices or not head_indices:
+                print(f"  [WARN] No overlap frames found via timestamp matching,"
+                      f" falling back to last/first {overlap} frames")
+                # Fall back to frame-count method
+                seg_i_count = sum(
+                    1 for d in (seg_i_dir / "frames").iterdir()
+                    if d.is_dir() and d.name.startswith("frame_"))
+                tail_indices = list(range(max(0, seg_i_count - overlap), seg_i_count))
+                head_indices = list(range(0, overlap))
+        else:
+            # OAK-D capture: overlap defined by frame count (copied frames)
+            seg_i_frames_dir = seg_i_dir / "frames"
+            seg_i_count = sum(1 for d in seg_i_frames_dir.iterdir()
+                             if d.is_dir() and d.name.startswith("frame_"))
+
+            tail_indices = list(range(max(0, seg_i_count - overlap), seg_i_count))
+            head_indices = list(range(0, overlap))
 
         print(f"  Overlap: seg_{i} frames {tail_indices[0]}-{tail_indices[-1]}"
               f" ↔ seg_{i+1} frames {head_indices[0]}-{head_indices[-1]}")
@@ -290,15 +456,31 @@ def main():
         source_overlap = load_overlap_cloud(
             seg_j_dir, head_indices, seg_j_dir / "mast3r_output")
 
+        # Pre-downsample overlap clouds to keep RANSAC tractable
+        if reg_voxel > 0:
+            target_overlap = target_overlap.voxel_down_sample(reg_voxel)
+            source_overlap = source_overlap.voxel_down_sample(reg_voxel)
+
         print(f"  Overlap clouds: target={len(target_overlap.points):,}"
               f"  source={len(source_overlap.points):,}")
+
+        # Compute pose-based initial alignment from MASt3R poses
+        T_init = compute_pose_based_init(
+            seg_i_dir, seg_j_dir, tail_indices, head_indices)
+        if T_init is not None:
+            # Chain with the cumulative transform so both are in seg_0's frame
+            T_init = transforms[i] @ T_init
+            print(f"  Pose-based init: computed successfully")
+        else:
+            print(f"  Pose-based init: not available, will use RANSAC")
 
         # Transform target overlap into seg_0 frame
         target_in_global = o3d.geometry.PointCloud(target_overlap)
         target_in_global.transform(transforms[i])
 
-        # Register source → target (both in global frame after transform)
-        T_local = register_pair(source_overlap, target_in_global, reg_voxel)
+        # Register source → target
+        T_local = register_pair(source_overlap, target_in_global, reg_voxel,
+                                init_transform=T_init)
 
         # Cumulative: seg_{i+1} → seg_0 = T_local (which already maps to global)
         transforms.append(T_local)

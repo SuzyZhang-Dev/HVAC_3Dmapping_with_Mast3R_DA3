@@ -30,7 +30,7 @@ DEFAULTS = {
     # Frame extraction
     "extract_fps"             : "2",
     "extract_max_frames"      : "50",
-    "blur_threshold"          : "50.0",
+    "blur_threshold"          : "1.0",
 
     # MASt3R
     "mast3r_image_size"       : "512",
@@ -45,7 +45,7 @@ DEFAULTS = {
     "mast3r_matching_conf_thr" : "0.0",
 
     # DA3
-    "da3_model"               : "DA3-SMALL",
+    "da3_model"               : "DA3-LARGE",
 
     # Results (auto-written by scripts)
     "mast3r_pose_time_sec"    : "",   # running time

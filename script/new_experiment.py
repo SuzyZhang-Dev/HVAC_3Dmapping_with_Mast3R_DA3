@@ -59,7 +59,6 @@ def find_project_root() -> Path:
 SUBDIRS = [
     "frames",
     "mast3r_output",
-    "da3_output",
     "final_output",
     "eval",
 ]
