@@ -20,6 +20,7 @@ import sys
 import numpy as np
 import open3d as o3d
 from pathlib import Path
+from scipy.ndimage import median_filter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exp_config import (load_config, get_paths, validate_config,
@@ -309,6 +310,26 @@ def main():
                 import cv2
                 conf = cv2.resize(conf, (W, H), interpolation=cv2.INTER_LINEAR)
             valid = valid & (conf > conf_threshold)
+
+        # Depth outlier filtering: reject pixels whose depth deviates too much
+        # from the local median. This removes protruding objects (debris, rocks)
+        # that distort the point cloud while preserving the pipe wall surface.
+        depth_outlier_ratio = 0.3   # reject if |depth - median| / median > 30%
+        median_kernel = 11          # neighbourhood size in pixels
+        depth_for_median = np.where(valid, depth, np.nan)
+        # median_filter doesn't handle nan, so replace invalid with 0 and
+        # compute median only over the valid mask
+        depth_filled = np.where(valid, depth, 0.0)
+        local_median = median_filter(depth_filled, size=median_kernel, mode='reflect')
+        # Only apply where local_median is meaningful (> 0)
+        median_valid = local_median > 0
+        deviation = np.abs(depth - local_median) / np.clip(local_median, 1e-6, None)
+        depth_outlier_mask = median_valid & (deviation > depth_outlier_ratio)
+        n_outliers = np.sum(depth_outlier_mask & valid)
+        if n_outliers > 0:
+            valid = valid & ~depth_outlier_mask
+            print(f"    depth outlier filter: removed {n_outliers:,} pixels "
+                  f"({100*n_outliers/np.sum(raw_valid):.1f}%)")
 
 
         uu, vv = np.meshgrid(np.arange(W), np.arange(H))
