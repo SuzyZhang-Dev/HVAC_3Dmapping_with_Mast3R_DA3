@@ -44,7 +44,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp_dir",   required=True)
     parser.add_argument("--no_viewer", action="store_true")
+    parser.add_argument("--per_frame", action="store_true",
+                        help="Save per-frame point cloud slices to final_output/slices/")
+    parser.add_argument("--skip_frames", type=str, default=None,
+                        help="Comma-separated frame indices to skip (e.g. --skip_frames 30,31,32,37)")
     args = parser.parse_args()
+
+    skip_set = set()
+    if args.skip_frames:
+        skip_set = {int(x.strip()) for x in args.skip_frames.split(",")}
+        print(f"Skipping frames: {sorted(skip_set)}")
 
     cfg   = load_config(args.exp_dir)
     paths = get_paths(args.exp_dir)
@@ -270,6 +279,9 @@ def main():
     image_name   = "rgb.jpg" if input_source == "video" else "mono_left.jpg"
 
     for i, depth_path in enumerate(depth_files):
+        if i in skip_set:
+            print(f"  {depth_path.parent.name}: SKIPPED")
+            continue
         depth = np.load(str(depth_path)).astype(np.float32)   # (H, W)
         raw_valid = depth > 0
         if depth_source == "stereo":
@@ -358,6 +370,18 @@ def main():
         print(f"  {depth_path.parent.name}: {pts_world.shape[0]:,} points"
               f"  (fx={fx:.1f} fy={fy:.1f})")
 
+        # Per-frame slice output for debugging
+        if args.per_frame:
+            slice_dir = paths["final_dir"] / "slices"
+            slice_dir.mkdir(exist_ok=True)
+            pcd_slice = o3d.geometry.PointCloud()
+            pcd_slice.points = o3d.utility.Vector3dVector(pts_world)
+            if img_path.exists():
+                pcd_slice.colors = o3d.utility.Vector3dVector(colors)
+            slice_path = slice_dir / f"frame_{i:06d}.ply"
+            o3d.io.write_point_cloud(str(slice_path), pcd_slice)
+            print(f"    → slice saved: {slice_path.name}")
+
     # ── Save ─────────────────────────────────────────────────────────────────
     all_points = np.concatenate(all_points, axis=0)
     print(f"\nTotal: {all_points.shape[0]:,} points")
@@ -365,7 +389,7 @@ def main():
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(all_points)
 
-    if all_colors and len(all_colors) == len(depth_files):
+    if all_colors:
         all_colors = np.concatenate(all_colors, axis=0)
         pcd.colors = o3d.utility.Vector3dVector(all_colors)
         print("  (with RGB colour)")

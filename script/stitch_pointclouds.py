@@ -179,8 +179,49 @@ def load_overlap_cloud(exp_dir: Path, frame_indices: list,
     return pcd
 
 
+def _load_poses_for_indices(exp_dir: Path, indices: list):
+    """Load poses for given frame indices. Returns array or None."""
+    poses_file = exp_dir / "mast3r_output" / "poses.npy"
+    if not poses_file.exists():
+        return None
+    poses = np.load(str(poses_file))
+    valid = [idx for idx in indices if idx < len(poses)]
+    if not valid:
+        return None
+    return np.array([poses[idx] for idx in valid])
+
+
+def compute_scale_from_clouds(target_cloud: o3d.geometry.PointCloud,
+                              source_cloud: o3d.geometry.PointCloud) -> float:
+    """
+    Estimate the scale ratio between two overlap point clouds using their
+    bounding box diagonals.
+
+    Both clouds represent the same physical region, so their real-world
+    extent should be equal. The ratio of bounding box diagonals gives
+    the scale factor to apply to source to match target's size.
+
+    Returns 1.0 if estimation fails.
+    """
+    if len(target_cloud.points) < 10 or len(source_cloud.points) < 10:
+        return 1.0
+
+    tgt_bb = target_cloud.get_axis_aligned_bounding_box()
+    src_bb = source_cloud.get_axis_aligned_bounding_box()
+
+    tgt_diag = np.linalg.norm(tgt_bb.get_max_bound() - tgt_bb.get_min_bound())
+    src_diag = np.linalg.norm(src_bb.get_max_bound() - src_bb.get_min_bound())
+
+    if src_diag < 1e-6 or tgt_diag < 1e-6:
+        return 1.0
+
+    scale = tgt_diag / src_diag
+    return scale
+
+
 def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
                             tail_indices: list, head_indices: list,
+                            scale: float = 1.0,
                             ) -> np.ndarray | None:
     """
     Compute initial alignment from MASt3R poses of the overlap frames.
@@ -192,30 +233,27 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
     We pick the centroid pose from each side and compute:
         T_init = pose_i_mean @ inv(pose_j_mean)
 
+    The scale parameter rescales seg_j's translations before computing the
+    transform, so both segments are in the same spatial scale.
+
     This maps seg_j's coordinate system into seg_i's, giving ICP a good
     starting point without relying on geometric feature matching.
     """
-    def load_poses(exp_dir, indices):
-        poses_file = exp_dir / "mast3r_output" / "poses.npy"
-        if not poses_file.exists():
-            return None
-        poses = np.load(str(poses_file))
-        valid = [idx for idx in indices if idx < len(poses)]
-        if not valid:
-            return None
-        return np.array([poses[idx] for idx in valid])
-
-    poses_i = load_poses(seg_i_dir, tail_indices)
-    poses_j = load_poses(seg_j_dir, head_indices)
+    poses_i = _load_poses_for_indices(seg_i_dir, tail_indices)
+    poses_j = _load_poses_for_indices(seg_j_dir, head_indices)
 
     if poses_i is None or poses_j is None:
         return None
 
+    # Apply scale to seg_j translations
+    poses_j_scaled = poses_j.copy()
+    poses_j_scaled[:, :3, 3] *= scale
+
     # Average translation and use the middle frame's rotation as representative
     t_i_mean = poses_i[:, :3, 3].mean(axis=0)
-    t_j_mean = poses_j[:, :3, 3].mean(axis=0)
+    t_j_mean = poses_j_scaled[:, :3, 3].mean(axis=0)
     R_i = poses_i[len(poses_i) // 2, :3, :3]
-    R_j = poses_j[len(poses_j) // 2, :3, :3]
+    R_j = poses_j_scaled[len(poses_j_scaled) // 2, :3, :3]
 
     # Build representative poses
     pose_i = np.eye(4)
@@ -226,7 +264,7 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
     pose_j[:3, :3] = R_j
     pose_j[:3, 3] = t_j_mean
 
-    # T_init transforms points from seg_j's space into seg_i's space
+    # T_init transforms points from seg_j's (scaled) space into seg_i's space
     T_init = pose_i @ np.linalg.inv(pose_j)
 
     return T_init
@@ -290,7 +328,7 @@ def register_pair(source: o3d.geometry.PointCloud,
     print(f"    ICP refinement...")
     icp = o3d.pipelines.registration.registration_icp(
         source, target,
-        max_correspondence_distance=voxel_size * 1.0,
+        max_correspondence_distance=voxel_size * 3.0,
         init=init_transform,
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
         criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100),
@@ -400,6 +438,7 @@ def main():
     # ── Sequential pairwise registration ──
     # transformations[i] = cumulative transform to bring segment i into seg_0's frame
     transforms = [np.eye(4)]  # seg_0 stays in place
+    seg_scales = [1.0]       # seg_0 has scale 1.0
 
     reg_voxel = args.voxel_size if args.voxel_size > 0 else 0.005
 
@@ -464,9 +503,19 @@ def main():
         print(f"  Overlap clouds: target={len(target_overlap.points):,}"
               f"  source={len(source_overlap.points):,}")
 
+        # Compute scale factor from overlap cloud bounding boxes
+        scale = compute_scale_from_clouds(target_overlap, source_overlap)
+        print(f"  Scale factor: {scale:.4f}  "
+              f"(seg_{i+1} will be {'enlarged' if scale > 1 else 'shrunk'} "
+              f"by {abs(scale - 1) * 100:.1f}%)")
+
+        # Scale source overlap cloud to match target's scale
+        if abs(scale - 1.0) > 0.01:
+            source_overlap.scale(scale, center=source_overlap.get_center())
+
         # Compute pose-based initial alignment from MASt3R poses
         T_init = compute_pose_based_init(
-            seg_i_dir, seg_j_dir, tail_indices, head_indices)
+            seg_i_dir, seg_j_dir, tail_indices, head_indices, scale=scale)
         if T_init is not None:
             # Chain with the cumulative transform so both are in seg_0's frame
             T_init = transforms[i] @ T_init
@@ -484,13 +533,24 @@ def main():
 
         # Cumulative: seg_{i+1} → seg_0 = T_local (which already maps to global)
         transforms.append(T_local)
+        seg_scales.append(scale)
 
     # ── Merge all clouds ──
+    # Compute cumulative scale for each segment (seg_0 = 1.0)
+    cum_scales = [1.0]
+    for idx in range(1, len(clouds)):
+        cum_scales.append(cum_scales[idx - 1] * seg_scales[idx])
+
     print(f"\nMerging {len(clouds)} segments...")
     merged = o3d.geometry.PointCloud()
 
     for i, (pcd, T) in enumerate(zip(clouds, transforms)):
         transformed = o3d.geometry.PointCloud(pcd)
+        # Apply cumulative scale before transform
+        s = cum_scales[i]
+        if abs(s - 1.0) > 0.01:
+            transformed.scale(s, center=transformed.get_center())
+            print(f"  seg_{i}: scale={s:.4f}")
         transformed.transform(T)
         merged += transformed
         print(f"  seg_{i}: +{len(pcd.points):,} points")

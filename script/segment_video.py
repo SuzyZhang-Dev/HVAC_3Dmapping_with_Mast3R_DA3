@@ -216,6 +216,12 @@ def main():
                         help="Optional suffix for session directory name")
     parser.add_argument("--min_overlap", type=float, default=5.0,
                         help="Minimum overlap in seconds to warn (default: 5)")
+    parser.add_argument("--session_dir", default=None,
+                        help="Append segments to an existing session directory "
+                             "(instead of creating a new one)")
+    parser.add_argument("--seg_prefix", default=None,
+                        help="Custom segment name prefix (e.g. seg_002a). "
+                             "Only works with --session_dir.")
     parser.add_argument("--root", default=None,
                         help="Project root directory (default: auto-detect)")
     args = parser.parse_args()
@@ -234,8 +240,13 @@ def main():
         print(f"[ERROR] {e}")
         sys.exit(1)
 
-    if len(segments) < 2:
-        print("[ERROR] Need at least 2 segments. For a single segment, use new_experiment.py directly.")
+    if len(segments) < 1:
+        print("[ERROR] Need at least 1 segment.")
+        sys.exit(1)
+
+    if len(segments) < 2 and not args.session_dir:
+        print("[ERROR] Need at least 2 segments for a new session. "
+              "Use --session_dir to append a single segment to an existing session.")
         sys.exit(1)
 
     # Validate video duration
@@ -260,31 +271,56 @@ def main():
             print(issue)
         print()
 
-    # Create session directory
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    session_name = f"session_{ts}"
-    if args.session_name:
-        session_name += f"_{args.session_name}"
+    # Create or reuse session directory
+    existing_manifest = None
+    if args.session_dir:
+        session_dir = Path(args.session_dir).resolve()
+        if not session_dir.exists():
+            print(f"[ERROR] Session directory not found: {session_dir}")
+            sys.exit(1)
+        # Load existing manifest to determine next segment index
+        manifest_path = session_dir / "segments.json"
+        if manifest_path.exists():
+            with open(manifest_path) as f:
+                existing_manifest = json.load(f)
+    else:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        session_name = f"session_{ts}"
+        if args.session_name:
+            session_name += f"_{args.session_name}"
+        sessions_root = project_root / "data" / "sessions"
+        session_dir = sessions_root / session_name
+        session_dir.mkdir(parents=True, exist_ok=True)
 
-    sessions_root = project_root / "data" / "sessions"
-    session_dir = sessions_root / session_name
-    session_dir.mkdir(parents=True, exist_ok=True)
-
-    # Copy source video to session
+    # Copy source video to session (skip if already there)
     raw_video_dest = session_dir / video_path.name
-    shutil.copy2(video_path, raw_video_dest)
+    if not raw_video_dest.exists():
+        shutil.copy2(video_path, raw_video_dest)
 
     exp_root = project_root / "data" / "experiments"
 
+    # Determine starting segment index
+    if existing_manifest:
+        next_seg_idx = max(s["segment_index"] for s in existing_manifest["segments"]) + 1
+    else:
+        next_seg_idx = 0
+
     # Print plan
-    print(f"\nSession : {session_dir}")
+    mode = "Appending to" if args.session_dir else "Session"
+    print(f"\n{mode} : {session_dir}")
     print(f"Video   : {video_path.name} ({format_time(duration) if duration else '?'})")
-    print(f"Segments: {len(segments)}\n")
+    print(f"Segments: {len(segments)} (starting at index {next_seg_idx})\n")
 
     manifest_segments = []
 
     for i, (start, end) in enumerate(segments):
-        seg_name = f"seg_{i:03d}"
+        seg_idx = next_seg_idx + i
+        if args.seg_prefix and len(segments) == 1:
+            seg_name = args.seg_prefix
+        elif args.seg_prefix:
+            seg_name = f"{args.seg_prefix}_{i}"
+        else:
+            seg_name = f"seg_{seg_idx:03d}"
         seg_dir = session_dir / seg_name
         exp_id = next_exp_id(exp_root)
         exp_dir = seg_dir / exp_id
@@ -331,16 +367,23 @@ def main():
         })
 
     # Write session manifest (compatible with stitch_pointclouds.py)
-    manifest = {
-        "session_dir": str(session_dir.resolve()),
-        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "source_video": str(video_path),
-        "video_duration_sec": duration,
-        "note": args.note,
-        "segment_count": len(segments),
-        "overlap_frames": 5,  # default for stitch; actual overlap is time-based
-        "segments": manifest_segments,
-    }
+    if existing_manifest:
+        # Append to existing manifest
+        manifest = existing_manifest
+        manifest["segments"].extend(manifest_segments)
+        manifest["segment_count"] = len(manifest["segments"])
+        manifest["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    else:
+        manifest = {
+            "session_dir": str(session_dir.resolve()),
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source_video": str(video_path),
+            "video_duration_sec": duration,
+            "note": args.note,
+            "segment_count": len(segments),
+            "overlap_frames": 5,  # default for stitch; actual overlap is time-based
+            "segments": manifest_segments,
+        }
 
     manifest_path = session_dir / "segments.json"
     with open(manifest_path, "w") as f:
