@@ -191,11 +191,116 @@ def _load_poses_for_indices(exp_dir: Path, indices: list):
     return np.array([poses[idx] for idx in valid])
 
 
+def umeyama_alignment(src_pts: np.ndarray, tgt_pts: np.ndarray):
+    """
+    Umeyama alignment: find scale, rotation, translation that minimise
+        || tgt - (s * R @ src + t) ||^2
+
+    Input: src_pts, tgt_pts — (N, 3) matched point pairs.
+    Returns: scale (float), R (3,3), t (3,), T (4,4 homogeneous with scale baked in).
+    """
+    assert src_pts.shape == tgt_pts.shape and src_pts.shape[1] == 3
+    n = src_pts.shape[0]
+
+    mu_src = src_pts.mean(axis=0)
+    mu_tgt = tgt_pts.mean(axis=0)
+    src_c = src_pts - mu_src
+    tgt_c = tgt_pts - mu_tgt
+
+    var_src = np.sum(src_c ** 2) / n
+
+    H = (src_c.T @ tgt_c) / n          # (3, 3)
+    U, D, Vt = np.linalg.svd(H)
+    S = np.eye(3)
+    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
+        S[2, 2] = -1
+
+    R = Vt.T @ S @ U.T
+    scale = np.trace(np.diag(D) @ S) / max(var_src, 1e-12)
+    t = mu_tgt - scale * (R @ mu_src)
+
+    T = np.eye(4)
+    T[:3, :3] = scale * R
+    T[:3, 3] = t
+    return scale, R, t, T
+
+
+def compute_scale_from_correspondences(source: o3d.geometry.PointCloud,
+                                        target: o3d.geometry.PointCloud,
+                                        voxel_size: float,
+                                        init_transform: np.ndarray | None = None):
+    """
+    Estimate scale between source and target using point correspondences
+    and Umeyama alignment.
+
+    Strategy:
+      1. If init_transform is provided, use it to coarsely align source→target
+      2. Find nearest-neighbour correspondences
+      3. Filter outliers (distance > 3× median)
+      4. Run Umeyama to get scale + R + t
+
+    Returns: scale (float), T_sim (4×4 similarity transform).
+    Falls back to (1.0, init_transform or identity) on failure.
+    """
+    fallback_T = init_transform if init_transform is not None else np.eye(4)
+
+    src_pts = np.asarray(source.points)
+    tgt_pts = np.asarray(target.points)
+    if len(src_pts) < 20 or len(tgt_pts) < 20:
+        return 1.0, fallback_T
+
+    # Coarsely align source if we have an init
+    if init_transform is not None:
+        src_h = np.hstack([src_pts, np.ones((len(src_pts), 1))])
+        src_aligned = (init_transform @ src_h.T)[:3].T
+    else:
+        src_aligned = src_pts
+
+    # Find nearest-neighbour correspondences
+    tgt_tree = o3d.geometry.KDTreeFlann(target)
+    corr_src = []
+    corr_tgt = []
+    dists = []
+    for pt in src_aligned:
+        [_, idx, d2] = tgt_tree.search_knn_vector_3d(pt, 1)
+        corr_src.append(pt)
+        corr_tgt.append(tgt_pts[idx[0]])
+        dists.append(d2[0] ** 0.5)
+
+    dists = np.array(dists)
+    median_d = np.median(dists)
+    # Keep only inliers (within 3× median distance)
+    mask = dists < max(median_d * 3.0, voxel_size * 5.0)
+    corr_src = np.array(corr_src)[mask]
+    corr_tgt = np.array(corr_tgt)[mask]
+
+    if len(corr_src) < 20:
+        return 1.0, fallback_T
+
+    # Umeyama on the ORIGINAL (unaligned) source points for the inlier set
+    # We need correspondences in original source space
+    src_original = src_pts[np.where(mask)[0]] if init_transform is None else None
+
+    if init_transform is not None:
+        # We matched in aligned space; now get corresponding original source points
+        # mask is over src_aligned, which has same indexing as src_pts
+        indices = np.where(mask)[0]
+        src_original = src_pts[indices]
+        tgt_matched = corr_tgt
+    else:
+        src_original = corr_src
+        tgt_matched = corr_tgt
+
+    scale, R, t, T_sim = umeyama_alignment(src_original, tgt_matched)
+
+    return scale, T_sim
+
+
 def compute_scale_from_clouds(target_cloud: o3d.geometry.PointCloud,
                               source_cloud: o3d.geometry.PointCloud) -> float:
     """
     Estimate the scale ratio between two overlap point clouds using their
-    bounding box diagonals.
+    bounding box diagonals.  (DEPRECATED — kept as fallback only.)
 
     Both clouds represent the same physical region, so their real-world
     extent should be equal. The ratio of bounding box diagonals gives
@@ -328,10 +433,12 @@ def register_pair(source: o3d.geometry.PointCloud,
     print(f"    ICP refinement...")
     icp = o3d.pipelines.registration.registration_icp(
         source, target,
-        max_correspondence_distance=voxel_size * 3.0,
+        max_correspondence_distance=voxel_size * 8.0,
         init=init_transform,
-        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=100),
+        # Point-to-Point avoids the axial sliding degeneracy that Point-to-Plane
+        # suffers on cylindrical surfaces (zero gradient along the pipe axis).
+        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=200),
     )
 
     print(f"    ICP   fitness={icp.fitness:.4f}  RMSE={icp.inlier_rmse:.6f}")
@@ -503,55 +610,147 @@ def main():
         print(f"  Overlap clouds: target={len(target_overlap.points):,}"
               f"  source={len(source_overlap.points):,}")
 
-        # Compute scale factor from overlap cloud bounding boxes
-        scale = compute_scale_from_clouds(target_overlap, source_overlap)
+        # ── Compute initial alignment ──
+        # Try pose-based init first (without scale, just for coarse alignment)
+        T_init_rigid = compute_pose_based_init(
+            seg_i_dir, seg_j_dir, tail_indices, head_indices, scale=1.0)
+
+        # Transform target overlap into seg_0 frame for all subsequent steps
+        target_in_global = o3d.geometry.PointCloud(target_overlap)
+        target_in_global.transform(transforms[i])
+
+        if T_init_rigid is not None:
+            T_init_rigid = transforms[i] @ T_init_rigid
+            print(f"  Pose-based init: computed (rigid, no scale)")
+        else:
+            print(f"  Pose-based init: not available")
+
+        # ── Scale estimation: bbox-first, then Umeyama refinement ──
+        #
+        # Why two stages?
+        # T_init_rigid has NO scale correction (scale=1.0).  When it's used to
+        # coarsely align source → global the source lands at the wrong scale.
+        # Umeyama then finds NN correspondences between wrong-scale source and
+        # correctly-scaled target → bad matches → biased scale estimate.
+        #
+        # Fix: first apply the cheap bbox scale so both clouds are at the same
+        # scale when correspondences are collected; Umeyama then only needs to
+        # fine-tune (scale_refine ≈ 1.0).
+        #
+        # Stage 1 — bbox scale (fast, scale-agnostic rough estimate)
+        bbox_scale = compute_scale_from_clouds(target_in_global, source_overlap)
+        bbox_scale = float(np.clip(bbox_scale, 0.2, 5.0))
+
+        # Stage 2 — pre-scale source by bbox, then Umeyama for refinement
+        # Build helper matrices
+        S_bbox = np.eye(4); S_bbox[:3, :3] = bbox_scale * np.eye(3)
+        inv_S_bbox = np.eye(4); inv_S_bbox[:3, :3] = (1.0 / bbox_scale) * np.eye(3)
+
+        source_prescaled = o3d.geometry.PointCloud(source_overlap)
+        if abs(bbox_scale - 1.0) > 0.01:
+            pts = np.asarray(source_prescaled.points) * bbox_scale
+            source_prescaled.points = o3d.utility.Vector3dVector(pts)
+
+        # Adjust the rigid init for the pre-scaled source:
+        # T_init_rigid maps orig → global.
+        # For bbox*orig: T_init_rigid @ inv_S_bbox maps (bbox*orig) → global.
+        if T_init_rigid is not None:
+            T_init_for_prescaled = T_init_rigid @ inv_S_bbox
+        else:
+            T_init_for_prescaled = None
+
+        if T_init_for_prescaled is not None:
+            refine_scale, T_sim_refined = compute_scale_from_correspondences(
+                source_prescaled, target_in_global, reg_voxel,
+                init_transform=T_init_for_prescaled)
+        else:
+            # No pose init: try FPFH coarse on bbox-prescaled source
+            src_down, src_fpfh = preprocess_cloud(source_prescaled, reg_voxel)
+            tgt_down, tgt_fpfh = preprocess_cloud(target_in_global, reg_voxel)
+            ransac = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
+                src_down, tgt_down, src_fpfh, tgt_fpfh,
+                mutual_filter=True,
+                max_correspondence_distance=reg_voxel * 2.0,
+                estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(False),
+                ransac_n=3,
+                checkers=[
+                    o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
+                    o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(reg_voxel * 2.0),
+                ],
+                criteria=o3d.pipelines.registration.RANSACConvergenceCriteria(100000, 0.999),
+            )
+            print(f"    RANSAC coarse: fitness={ransac.fitness:.4f}")
+            refine_scale, T_sim_refined = compute_scale_from_correspondences(
+                source_prescaled, target_in_global, reg_voxel,
+                init_transform=ransac.transformation)
+
+        # Combine: total scale = bbox * refinement
+        # Clamp the refinement to ±50% to avoid Umeyama instability
+        refine_scale = float(np.clip(refine_scale, 0.5, 2.0))
+        scale = bbox_scale * refine_scale
+
+        print(f"  Scale — bbox: {bbox_scale:.4f}  Umeyama-refine: {refine_scale:.4f}"
+              f"  total: {scale:.4f}")
         print(f"  Scale factor: {scale:.4f}  "
               f"(seg_{i+1} will be {'enlarged' if scale > 1 else 'shrunk'} "
               f"by {abs(scale - 1) * 100:.1f}%)")
 
-        # Scale source overlap cloud to match target's scale
+        # ── Apply total scale around origin, then rigid ICP ──
+        # Origin-based scaling: S_origin = diag(s,s,s,1), no translation term.
+        # Lets us cleanly bake into: T_full = T_local @ S_origin.
+        S_origin = np.eye(4)
+        S_origin[:3, :3] = scale * np.eye(3)
+        inv_S_total = np.eye(4)
+        inv_S_total[:3, :3] = (1.0 / scale) * np.eye(3)
+
+        source_scaled = o3d.geometry.PointCloud(source_overlap)
         if abs(scale - 1.0) > 0.01:
-            source_overlap.scale(scale, center=source_overlap.get_center())
+            pts = np.asarray(source_scaled.points) * scale
+            source_scaled.points = o3d.utility.Vector3dVector(pts)
 
-        # Compute pose-based initial alignment from MASt3R poses
-        T_init = compute_pose_based_init(
+        # ICP init: use camera trajectory with correct scale — more reliable than
+        # geometry-based Umeyama for degenerate shapes (cylindrical pipes).
+        # compute_pose_based_init(scale=scale) multiplies seg_j translations by
+        # `scale`, which matches origin-based scaling of the point cloud.
+        T_pose_scaled = compute_pose_based_init(
             seg_i_dir, seg_j_dir, tail_indices, head_indices, scale=scale)
-        if T_init is not None:
-            # Chain with the cumulative transform so both are in seg_0's frame
-            T_init = transforms[i] @ T_init
-            print(f"  Pose-based init: computed successfully")
+
+        if T_pose_scaled is not None:
+            # Bring into seg_0's global frame
+            T_icp_init = transforms[i] @ T_pose_scaled
+            print(f"  Using scaled pose-based init for ICP (resists axial sliding)")
+        elif T_sim_refined is not None:
+            # Fallback: Umeyama geometry alignment (may bias along pipe axis)
+            ratio = bbox_scale / scale
+            adj = np.eye(4); adj[:3, :3] = ratio * np.eye(3)
+            T_icp_init = T_sim_refined @ adj
+            print(f"  Using Umeyama init for ICP (no pose data)")
+        elif T_init_rigid is not None:
+            T_icp_init = T_init_rigid @ inv_S_total
         else:
-            print(f"  Pose-based init: not available, will use RANSAC")
+            T_icp_init = None
 
-        # Transform target overlap into seg_0 frame
-        target_in_global = o3d.geometry.PointCloud(target_overlap)
-        target_in_global.transform(transforms[i])
+        # Register (rigid ICP on the pre-scaled source)
+        T_local = register_pair(source_scaled, target_in_global, reg_voxel,
+                                init_transform=T_icp_init)
 
-        # Register source → target
-        T_local = register_pair(source_overlap, target_in_global, reg_voxel,
-                                init_transform=T_init)
-
-        # Cumulative: seg_{i+1} → seg_0 = T_local (which already maps to global)
-        transforms.append(T_local)
+        # Bake scale into the final transform so merge needs no separate scale step.
+        # T_full: orig_pts → scale*orig_pts → T_local(scale*orig_pts)  [in global frame]
+        T_full = T_local @ S_origin
+        transforms.append(T_full)
         seg_scales.append(scale)
 
     # ── Merge all clouds ──
-    # Compute cumulative scale for each segment (seg_0 = 1.0)
-    cum_scales = [1.0]
-    for idx in range(1, len(clouds)):
-        cum_scales.append(cum_scales[idx - 1] * seg_scales[idx])
-
+    # Each transforms[i] already has scale baked in (T_full = T_local @ S_origin),
+    # so no separate scaling step is needed here.
     print(f"\nMerging {len(clouds)} segments...")
     merged = o3d.geometry.PointCloud()
 
     for i, (pcd, T) in enumerate(zip(clouds, transforms)):
         transformed = o3d.geometry.PointCloud(pcd)
-        # Apply cumulative scale before transform
-        s = cum_scales[i]
-        if abs(s - 1.0) > 0.01:
-            transformed.scale(s, center=transformed.get_center())
-            print(f"  seg_{i}: scale={s:.4f}")
         transformed.transform(T)
+        if i > 0:
+            print(f"  seg_{i}: scale={seg_scales[i]:.4f}")
         merged += transformed
         print(f"  seg_{i}: +{len(pcd.points):,} points")
 
