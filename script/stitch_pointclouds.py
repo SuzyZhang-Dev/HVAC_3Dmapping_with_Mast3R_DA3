@@ -585,13 +585,23 @@ def main():
                 tail_indices = list(range(max(0, seg_i_count - overlap), seg_i_count))
                 head_indices = list(range(0, overlap))
         else:
-            # OAK-D capture: overlap defined by frame count (copied frames)
-            seg_i_frames_dir = seg_i_dir / "frames"
-            seg_i_count = sum(1 for d in seg_i_frames_dir.iterdir()
-                             if d.is_dir() and d.name.startswith("frame_"))
+            # OAK-D / manual mode: use projected_frames.json when available
+            # so --skip_frames from back_projection.py is respected.
+            def _projected_indices(exp_dir: Path) -> list[int]:
+                manifest = exp_dir / "final_output" / "projected_frames.json"
+                if manifest.exists():
+                    with open(manifest) as f:
+                        return json.load(f)
+                # Fallback: count frame directories (no skip info)
+                frames_dir = exp_dir / "frames"
+                dirs = sorted(d for d in frames_dir.iterdir()
+                              if d.is_dir() and d.name.startswith("frame_"))
+                return [int(d.name.split("_")[1]) for d in dirs]
 
-            tail_indices = list(range(max(0, seg_i_count - overlap), seg_i_count))
-            head_indices = list(range(0, overlap))
+            idx_i = _projected_indices(seg_i_dir)
+            idx_j = _projected_indices(seg_j_dir)
+            tail_indices = idx_i[-overlap:]
+            head_indices = idx_j[:overlap]
 
         print(f"  Overlap: seg_{i} frames {tail_indices[0]}-{tail_indices[-1]}"
               f" ↔ seg_{i+1} frames {head_indices[0]}-{head_indices[-1]}")
