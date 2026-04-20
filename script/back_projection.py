@@ -382,6 +382,18 @@ def main():
             o3d.io.write_point_cloud(str(slice_path), pcd_slice)
             print(f"    → slice saved: {slice_path.name}")
 
+    # ── Save projected frame manifest ────────────────────────────────────────
+    # Record which frame indices were actually projected (i.e. not skipped).
+    # Used by stitch_multiway.py / stitch_pointclouds.py for pose-based init
+    # so they query the correct poses even when --skip_frames was used.
+    projected_indices = [
+        i for i, _ in enumerate(depth_files) if i not in skip_set
+    ]
+    manifest_path = paths["final_dir"] / "projected_frames.json"
+    with open(manifest_path, "w") as f:
+        json.dump(projected_indices, f)
+    print(f"Projected frame manifest → {manifest_path}  ({len(projected_indices)} frames)")
+
     # ── Save ─────────────────────────────────────────────────────────────────
     all_points = np.concatenate(all_points, axis=0)
     print(f"\nTotal: {all_points.shape[0]:,} points")

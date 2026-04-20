@@ -141,6 +141,58 @@ def estimate_scale_from_correspondences(source, target, init_transform,
     return scale
 
 
+def _load_poses_for_indices(exp_dir: Path, indices: list):
+    """Load MASt3R poses for given frame indices. Returns array or None."""
+    poses_file = exp_dir / "mast3r_output" / "poses.npy"
+    if not poses_file.exists():
+        return None
+    poses = np.load(str(poses_file))
+    valid = [idx for idx in indices if idx < len(poses)]
+    if not valid:
+        return None
+    return np.array([poses[idx] for idx in valid])
+
+
+def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
+                            tail_indices: list, head_indices: list,
+                            scale: float = 1.0) -> np.ndarray | None:
+    """
+    Compute rigid initial alignment from MASt3R camera poses.
+
+    Uses the centroid pose of seg_i's tail frames and seg_j's head frames
+    (both observing the physical overlap region) to estimate:
+        T_init = pose_i_mean @ inv(pose_j_mean)
+
+    This maps seg_j's coordinate system into seg_i's without relying on
+    geometric feature matching — critical for degenerate pipe geometry.
+    `scale` rescales seg_j translations to compensate for inter-segment
+    scale differences.
+    """
+    poses_i = _load_poses_for_indices(seg_i_dir, tail_indices)
+    poses_j = _load_poses_for_indices(seg_j_dir, head_indices)
+
+    if poses_i is None or poses_j is None:
+        return None
+
+    poses_j_scaled = poses_j.copy()
+    poses_j_scaled[:, :3, 3] *= scale
+
+    t_i_mean = poses_i[:, :3, 3].mean(axis=0)
+    t_j_mean = poses_j_scaled[:, :3, 3].mean(axis=0)
+    R_i = poses_i[len(poses_i) // 2, :3, :3]
+    R_j = poses_j_scaled[len(poses_j_scaled) // 2, :3, :3]
+
+    pose_i = np.eye(4)
+    pose_i[:3, :3] = R_i
+    pose_i[:3, 3] = t_i_mean
+
+    pose_j = np.eye(4)
+    pose_j[:3, :3] = R_j
+    pose_j[:3, 3] = t_j_mean
+
+    return pose_i @ np.linalg.inv(pose_j)
+
+
 def compute_pca(pcd: o3d.geometry.PointCloud):
     """
     PCA on a point cloud.
@@ -222,22 +274,65 @@ def pairwise_registration(source_down, target_down,
                           source_fpfh, target_fpfh,
                           source_full, target_full,
                           voxel_size: float,
-                          fitness_threshold: float):
+                          fitness_threshold: float,
+                          pose_init: np.ndarray | None = None):
     """
-    Multi-strategy registration for pipe-like geometry:
-      1. PCA axis alignment with 8 candidates (2 orientations × 4 rotations)
-      2. FPFH + RANSAC (fallback)
-    Each candidate → ICP refinement → pick best fitness.
+    Multi-strategy registration for pipe-like geometry.
+
+    When pose_init is provided (adjacent segments with MASt3R poses):
+      - Bypass PCA/FPFH competition entirely.
+      - Run ICP directly from pose_init with a generous correspondence
+        distance (pipe overlap is a small fraction of the full cloud,
+        so fitness on the full cloud will be low regardless of correctness).
+      - Trust the camera trajectory over geometric voting.
+
+    When pose_init is absent (non-adjacent or no pose data):
+      1. PCA axis alignment (8 candidates)
+      2. FPFH + RANSAC
+      → pick best by ICP fitness.
 
     Returns (transformation, information_matrix, scale, success).
     """
     dist_fine = voxel_size * 1.5
 
+    source_down.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+    target_down.estimate_normals(
+        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+
+    # ── Fast path: use pose_init directly, NO ICP on full clouds ─────────────
+    # ICP on full clouds maximises global correspondence count. For a 90° turn
+    # joining a straight, ICP will "pull" the turn cloud into the straight cloud
+    # to inflate fitness — destroying the correct junction geometry.
+    # The pose_based T_init is physically grounded; ICP would only corrupt it.
+    # We skip ICP entirely and use T_init as the final transform.
+    if pose_init is not None:
+        print(f"\n      pose_based init: using directly (no full-cloud ICP)")
+        best_T = pose_init
+        scale = 1.0   # pose-based init is rigid; scale estimated separately below
+
+        # Estimate scale from correspondences near the junction only
+        scale = estimate_scale_from_correspondences(
+            source_down, target_down, best_T, voxel_size)
+        print(f"      pose_based: scale={scale:.3f}")
+
+        # Build information matrix from the junction region
+        # (use tight dist_fine so only true junction correspondences count)
+        source_for_info = o3d.geometry.PointCloud(source_down)
+        if abs(scale - 1.0) > 0.01:
+            source_for_info.scale(scale, center=source_for_info.get_center())
+        info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
+            source_for_info, target_down, dist_fine, best_T)
+        print(f"      Winner: [pose_based]  scale={scale:.3f}")
+        return best_T, info, scale, True
+
+    # ── Slow path: geometric competition (no pose data) ───────────────────────
+    print(f"\n      ", end="")
+
     # ── Collect candidates ──
     all_candidates = []
 
     # Strategy 1: PCA axis alignment (pipe-aware)
-    print(f"\n      ", end="")
     pca_candidates = axis_align_candidates(source_down, target_down, voxel_size)
     all_candidates.extend(pca_candidates)
 
@@ -259,16 +354,10 @@ def pairwise_registration(source_down, target_down,
     if ransac.fitness >= 0.05:
         all_candidates.append(("fpfh", ransac.transformation))
 
-    # ── Evaluate all candidates with ICP ──
-    source_down.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
-    target_down.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
-
     best_fitness = -1
     best_T = None
     best_label = None
-    top3 = []  # for debug logging
+    top3 = []
 
     for label, T_init in all_candidates:
         icp = o3d.pipelines.registration.registration_icp(
@@ -337,6 +426,8 @@ def main():
                         help="Voxel size for registration (coarser=faster, default: 0.15)")
     parser.add_argument("--fitness_threshold", type=float, default=0.15,
                         help="Min ICP fitness to accept a pair (default: 0.15)")
+    parser.add_argument("--overlap_frames", type=int, default=10,
+                        help="Frames from each segment used for pose-based init (default: 10)")
     parser.add_argument("--no_viewer", action="store_true")
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
@@ -425,11 +516,51 @@ def main():
             tag = "adjacent" if is_adjacent else "loop"
             print(f"  seg_{i} ↔ seg_{j} ({tag})...", end=" ")
 
+            # Pose-based init for adjacent pairs only.
+            # Read actual frame indices from directory names — handles skipped
+            # or non-contiguous frames (e.g. manually sliced segments).
+            pose_init = None
+            if is_adjacent:
+                def projected_frame_indices(exp_dir: Path) -> list[int]:
+                    """
+                    Return frame indices that were actually projected into the
+                    point cloud.  Reads final_output/projected_frames.json written
+                    by back_projection.py (respects --skip_frames).
+                    Falls back to all frame directories if the manifest is absent
+                    (older runs without the manifest).
+                    """
+                    manifest = exp_dir / "final_output" / "projected_frames.json"
+                    if manifest.exists():
+                        with open(manifest) as f:
+                            return json.load(f)
+                    # Fallback: list frame directories (ignores skipped frames)
+                    frames_dir = exp_dir / "frames"
+                    if not frames_dir.exists():
+                        return []
+                    dirs = sorted(
+                        d for d in frames_dir.iterdir()
+                        if d.is_dir() and d.name.startswith("frame_"))
+                    return [int(d.name.split("_")[1]) for d in dirs]
+
+                idx_i = projected_frame_indices(exp_dirs[i])
+                idx_j = projected_frame_indices(exp_dirs[j])
+
+                if idx_i and idx_j:
+                    tail_indices = idx_i[-args.overlap_frames:]
+                    head_indices = idx_j[:args.overlap_frames]
+                    pose_init = compute_pose_based_init(
+                        exp_dirs[i], exp_dirs[j], tail_indices, head_indices)
+                    if pose_init is not None:
+                        print(f"\n    pose init: seg_{i} frames {tail_indices[0]}-"
+                              f"{tail_indices[-1]} ↔ seg_{j} frames "
+                              f"{head_indices[0]}-{head_indices[-1]}", end="")
+
             T, info, scale, ok = pairwise_registration(
                 clouds_down[j], clouds_down[i],  # source=j, target=i
                 fpfhs[j], fpfhs[i],
                 clouds_full[j], clouds_full[i],
-                reg_voxel, args.fitness_threshold)
+                reg_voxel, args.fitness_threshold,
+                pose_init=pose_init)
 
             if ok:
                 pairwise_scales[(i, j)] = scale
