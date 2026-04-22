@@ -98,8 +98,37 @@ def main():
     model.eval()
 
     imgs  = load_images(filelist, size=IMAGE_SIZE, verbose=True)
-    pairs = make_pairs(imgs, scene_graph=SCENEGRAPH_TYPE,
-                       prefilter=None, symmetrize=True)
+
+    pairs = make_pairs(imgs, scene_graph=SCENEGRAPH_TYPE, prefilter=None, symmetrize=True)
+
+    # ── U-turn loop closure pairs (OAK-D / stereo source only) ───────────────
+    if input_source == "oakd":
+        import json
+        uturn_indices = []
+        for i, d in enumerate(frame_dirs):
+            imu_file = d / "imu.json"
+            if imu_file.exists():
+                data = json.loads(imu_file.read_text())
+                if data.get("uturn_event"):
+                    uturn_indices.append(i)
+
+        if uturn_indices:
+            print(f"[uturn] Found {len(uturn_indices)} U-turn frame(s): {uturn_indices}")
+            WINDOW = 4
+            existing = {(id(a), id(b)) for a, b in pairs}
+            extra = []
+            for idx in uturn_indices:
+                before = range(max(0, idx - WINDOW), idx)
+                after = range(idx + 1, min(len(imgs), idx + WINDOW + 1))
+                for b in before:
+                    for a in after:
+                        if (id(imgs[b]), id(imgs[a])) not in existing:
+                            extra.append((imgs[b], imgs[a]))
+                            extra.append((imgs[a], imgs[b]))
+            pairs = pairs + extra
+            print(f"[uturn] Added {len(extra)} extra loop-closure pairs")
+
+
     print(f"Total pairs: {len(pairs)}")
 
     print("Running sparse_global_alignment...")

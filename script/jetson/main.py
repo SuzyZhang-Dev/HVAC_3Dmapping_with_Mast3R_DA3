@@ -9,8 +9,9 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -18,26 +19,21 @@ from typing import Optional
 import psutil
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, status
-
-load_dotenv()  # reads .env file in current directory
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+load_dotenv()
+
 # ── Configuration ─────────────────────────────────────────────────────────────
-API_USERNAME = os.getenv("API_USERNAME", "admin")
-API_PASSWORD = os.getenv("API_PASSWORD", "changeme")
-CAPTURE_SCRIPT_FIXED = os.getenv(
-    "CAPTURE_SCRIPT_FIXED",
+API_USERNAME   = os.getenv("API_USERNAME", "admin")
+API_PASSWORD   = os.getenv("API_PASSWORD", "changeme")
+CAPTURE_SCRIPT = os.getenv(
+    "CAPTURE_SCRIPT",
     str(Path(__file__).parent / "capture_save2jetson.py"),
 )
-CAPTURE_SCRIPT_ADAPTIVE = os.getenv(
-    "CAPTURE_SCRIPT_ADAPTIVE",
-    str(Path(__file__).parent / "capture_adaptive.py"),
-)
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "/home/iml/oakd_capture")
-DISK_PATH = os.getenv("DISK_PATH", "/")  # path to check disk usage
-# Use the same Python interpreter that's running this process (venv-aware)
-PYTHON = sys.executable
+DISK_PATH  = os.getenv("DISK_PATH", "/")
+PYTHON     = sys.executable
 
 logging.basicConfig(
     level=logging.INFO,
@@ -62,42 +58,43 @@ def verify(creds: HTTPBasicCredentials = Depends(security)) -> str:
 # ── Capture state ─────────────────────────────────────────────────────────────
 @dataclass
 class CaptureState:
-    process: Optional[asyncio.subprocess.Process] = None
-    is_running: bool = False
-    is_paused: bool = False
-    save_fps: int = 2
-    max_frames: int = 50
-    delay: int = 0
-    fps: int = 30
-    mode: str = "fixed"  # "fixed" or "adaptive"
-    start_time: float = 0.0
-    countdown_remaining: int = 0
-    exp_dir: Optional[str] = None
-    _monitor_task: Optional[asyncio.Task] = None
+    process:              Optional[asyncio.subprocess.Process] = None
+    is_running:           bool  = False
+    is_paused:            bool  = False
+    save_fps:             int   = 2
+    max_frames:           int   = 500
+    delay:                int   = 0
+    fps:                  int   = 30
+    gyro_threshold:       float = 5.0
+    uturn_threshold:      float = 150.0
+    start_time:           float = 0.0
+    countdown_remaining:  int   = 0
+    completed_frames:     int   = 0   # persists after stop
+    exp_dir:              Optional[str] = None
+    _monitor_task:        Optional[asyncio.Task] = None
 
 
 state = CaptureState()
-
-app = FastAPI(title="Jetson OAK-D Capture API")
+app   = FastAPI(title="Jetson OAK-D Capture API")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 def _count_saved_frames() -> int:
-    """Count frame_NNNNNN directories in the current experiment."""
     if not state.exp_dir:
         return 0
     frames_dir = Path(state.exp_dir) / "frames"
     if not frames_dir.exists():
         return 0
-    return sum(1 for d in frames_dir.iterdir() if d.is_dir() and d.name.startswith("frame_"))
+    return sum(
+        1 for d in frames_dir.iterdir()
+        if d.is_dir() and d.name.startswith("frame_")
+    )
 
 
 def _find_latest_image() -> Optional[Path]:
-    """Find the most recently modified rgb.jpg across all experiments."""
     output = Path(OUTPUT_DIR)
     if not output.exists():
         return None
-    # Search all rgb.jpg files, return newest
     images = list(output.rglob("rgb.jpg"))
     if not images:
         return None
@@ -108,13 +105,13 @@ def _disk_usage() -> dict:
     usage = psutil.disk_usage(DISK_PATH)
     return {
         "disk_total_gb": round(usage.total / (1024**3), 2),
-        "disk_used_gb": round(usage.used / (1024**3), 2),
-        "disk_free_gb": round(usage.free / (1024**3), 2),
+        "disk_used_gb":  round(usage.used  / (1024**3), 2),
+        "disk_free_gb":  round(usage.free  / (1024**3), 2),
     }
 
 
 async def _monitor_process():
-    """Background task: watch subprocess stdout and update state."""
+    """Watch subprocess stdout; update state.exp_dir and completed_frames."""
     proc = state.process
     if proc is None or proc.stdout is None:
         return
@@ -126,67 +123,48 @@ async def _monitor_process():
             decoded = line.decode(errors="replace").strip()
             log.info(f"[script] {decoded}")
 
-            # Detect experiment directory from script output
             if "Experiment directory" in decoded and ":" in decoded:
                 state.exp_dir = decoded.split(":", 1)[1].strip()
 
-            # Update countdown from output like "3... 2... 1..."
-            if "Starting in" in decoded:
-                state.countdown_remaining = state.delay
+            if "saved frame_" in decoded:
+                state.completed_frames = _count_saved_frames()
 
     except asyncio.CancelledError:
         pass
     finally:
-        # Process ended
         if proc.returncode is None:
             await proc.wait()
-        state.is_running = False
-        state.is_paused = False
+        state.is_running          = False
+        state.is_paused           = False
         state.countdown_remaining = 0
-        log.info(f"[monitor] Capture process exited with code {proc.returncode}")
+        log.info(f"[monitor] Capture exited with code {proc.returncode}")
 
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 @app.post("/capture/start")
 async def capture_start(
-    save_fps: int = 2,
-    max_frames: int = 50,
-    delay: int = 0,
-    fps: int = 30,
-    mode: str = "fixed",
-    motion_threshold: float = 10.0,
-    min_save_fps: int = 1,
-    max_save_fps: int = 8,
-    segment_size: int = 45,
-    overlap_frames: int = 5,
+    save_fps:        int   = 2,
+    max_frames:      int   = 500,
+    delay:           int   = 0,
+    fps:             int   = 30,
+    gyro_threshold:  float = 5.0,
+    uturn_threshold: float = 150.0,
     _user: str = Depends(verify),
 ):
     if state.is_running:
         raise HTTPException(status_code=409, detail="Capture already running")
 
-    if mode == "adaptive":
-        cmd = [
-            PYTHON, CAPTURE_SCRIPT_ADAPTIVE,
-            "--output", OUTPUT_DIR,
-            "--fps", str(fps),
-            "--max_frames", str(max_frames),
-            "--delay", str(delay),
-            "--motion_threshold", str(motion_threshold),
-            "--min_save_fps", str(min_save_fps),
-            "--max_save_fps", str(max_save_fps),
-            "--segment_size", str(segment_size),
-            "--overlap_frames", str(overlap_frames),
-        ]
-    else:
-        cmd = [
-            PYTHON, CAPTURE_SCRIPT_FIXED,
-            "--output", OUTPUT_DIR,
-            "--fps", str(fps),
-            "--save_fps", str(save_fps),
-            "--max_frames", str(max_frames),
-            "--delay", str(delay),
-        ]
-    log.info(f"Starting capture ({mode}): {' '.join(cmd)}")
+    cmd = [
+        PYTHON, CAPTURE_SCRIPT,
+        "--output",          OUTPUT_DIR,
+        "--fps",             str(fps),
+        "--save_fps",        str(save_fps),
+        "--max_frames",      str(max_frames),
+        "--delay",           str(delay),
+        "--gyro_threshold",  str(gyro_threshold),
+        "--uturn_threshold", str(uturn_threshold),
+    ]
+    log.info(f"Starting capture: {' '.join(cmd)}")
 
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -194,20 +172,20 @@ async def capture_start(
         stderr=asyncio.subprocess.STDOUT,
     )
 
-    state.process = proc
-    state.is_running = True
-    state.is_paused = False
-    state.save_fps = save_fps
-    state.max_frames = max_frames
-    state.delay = delay
-    state.fps = fps
-    state.mode = mode
-    state.start_time = time.time()
+    state.process             = proc
+    state.is_running          = True
+    state.is_paused           = False
+    state.save_fps            = save_fps
+    state.max_frames          = max_frames
+    state.delay               = delay
+    state.fps                 = fps
+    state.gyro_threshold      = gyro_threshold
+    state.uturn_threshold     = uturn_threshold
+    state.start_time          = time.time()
     state.countdown_remaining = delay
-    state.exp_dir = None
-
-    # Launch background monitor
-    state._monitor_task = asyncio.create_task(_monitor_process())
+    state.completed_frames    = 0
+    state.exp_dir             = None
+    state._monitor_task       = asyncio.create_task(_monitor_process())
 
     return {"status": "started", "pid": proc.pid}
 
@@ -252,7 +230,6 @@ async def capture_stop(_user: str = Depends(verify)):
     pid = state.process.pid
     log.info(f"Stopping capture (pid={pid})")
 
-    # Resume first if paused, otherwise SIGTERM won't be delivered
     if state.is_paused:
         try:
             os.kill(pid, signal.SIGCONT)
@@ -260,17 +237,17 @@ async def capture_stop(_user: str = Depends(verify)):
             pass
 
     try:
-        state.process.terminate()  # SIGTERM
+        state.process.terminate()
         try:
             await asyncio.wait_for(state.process.wait(), timeout=5.0)
         except asyncio.TimeoutError:
-            state.process.kill()  # SIGKILL fallback
+            state.process.kill()
             await state.process.wait()
     except ProcessLookupError:
         pass
 
-    state.is_running = False
-    state.is_paused = False
+    state.is_running          = False
+    state.is_paused           = False
     state.countdown_remaining = 0
     log.info("Capture stopped")
     return {"status": "stopped"}
@@ -278,16 +255,15 @@ async def capture_stop(_user: str = Depends(verify)):
 
 @app.get("/capture/status")
 async def capture_status(_user: str = Depends(verify)):
-    completed = _count_saved_frames() if state.is_running else 0
+    if state.is_running:
+        state.completed_frames = _count_saved_frames()
 
-    # Update countdown estimate
     countdown_remaining = 0
     if state.is_running and state.delay > 0:
-        elapsed = time.time() - state.start_time
+        elapsed             = time.time() - state.start_time
         countdown_remaining = max(0, int(state.delay - elapsed))
         state.countdown_remaining = countdown_remaining
 
-    # Determine status label
     if not state.is_running:
         status_label = "IDLE"
     elif countdown_remaining > 0:
@@ -298,11 +274,11 @@ async def capture_status(_user: str = Depends(verify)):
         status_label = "RUNNING"
 
     return {
-        "is_running": state.is_running,
-        "is_paused": state.is_paused,
-        "status": status_label,
-        "completed_frames": completed,
-        "total_frames": state.max_frames if state.is_running else 0,
+        "is_running":          state.is_running,
+        "is_paused":           state.is_paused,
+        "status":              status_label,
+        "completed_frames":    state.completed_frames,
+        "total_frames":        state.max_frames,
         "countdown_remaining": countdown_remaining,
         **_disk_usage(),
     }
@@ -321,22 +297,20 @@ async def list_experiments(_user: str = Depends(verify)):
     output = Path(OUTPUT_DIR)
     if not output.exists():
         return []
-
     experiments = []
     for d in sorted(output.iterdir(), reverse=True):
         if not d.is_dir() or not d.name.startswith("exp_"):
             continue
-        files = list(d.rglob("*"))
+        files      = list(d.rglob("*"))
         file_count = sum(1 for f in files if f.is_file())
-        total_size_mb = round(sum(f.stat().st_size for f in files if f.is_file()) / (1024**2), 2)
-        created = datetime.fromtimestamp(d.stat().st_ctime).isoformat()
+        size_mb    = round(sum(f.stat().st_size for f in files if f.is_file()) / (1024**2), 2)
+        created    = datetime.fromtimestamp(d.stat().st_ctime).isoformat()
         experiments.append({
-            "name": d.name,
-            "created": created,
+            "name":       d.name,
+            "created":    created,
             "file_count": file_count,
-            "size_mb": total_size_mb,
+            "size_mb":    size_mb,
         })
-
     return experiments
 
 
@@ -350,10 +324,9 @@ async def serve_frontend():
 @app.on_event("startup")
 async def on_startup():
     if API_PASSWORD == "changeme":
-        log.warning("⚠️  DEFAULT CREDENTIALS IN USE — change API_PASSWORD before exposing publicly!")
-    log.info(f"Capture script (fixed): {CAPTURE_SCRIPT_FIXED}")
-    log.info(f"Capture script (adaptive): {CAPTURE_SCRIPT_ADAPTIVE}")
-    log.info(f"Output directory: {OUTPUT_DIR}")
+        log.warning("DEFAULT CREDENTIALS IN USE — change API_PASSWORD in .env before deploying!")
+    log.info(f"Capture script : {CAPTURE_SCRIPT}")
+    log.info(f"Output dir     : {OUTPUT_DIR}")
 
 
 @app.on_event("shutdown")

@@ -25,7 +25,7 @@ DEFAULTS = {
 
     # Source strategy
     "input_source"            : "video",   # video / oakd
-    "depth_source"            : "da3",     # da3 / stereo / fused
+    "depth_source"            : "stereo",     # da3 / stereo / fused
 
     # Frame extraction
     "extract_fps"             : "2",
@@ -35,7 +35,7 @@ DEFAULTS = {
     # MASt3R
     "mast3r_image_size"       : "512",
     "mast3r_optim_level"      : "refine+depth",
-    "mast3r_scenegraph"       : "complete",
+    "mast3r_scenegraph"       : "complete", #swin-8 or swin-12
     "mast3r_lr1"              : "0.07",
     "mast3r_niter1"           : "300",
     "mast3r_lr2"              : "0.01",
