@@ -3,17 +3,6 @@
 Issue 3-2: Save synced frames to Jetson storage
 Epic 3 - Camera Data Capture & Storage
 
-Streams RGB, left mono, right mono, and depth frames from OAK-D Lite,
-saves them to disk in a directory structure compatible with pipeline.md.
-Uses a background writer thread with a bounded queue to decouple I/O
-from capture so microSD write latency does not cause frame drops.
-
-IMU-driven adaptive frame selection:
-  - Time trigger  : save if more than (1/save_fps) seconds have elapsed.
-  - Gyro trigger  : save if integrated rotation exceeds --gyro_threshold
-                    degrees on any axis since the last saved frame.
-Each saved frame gets an imu.json alongside the image files.
-
 Directory layout (pipeline.md compatible):
     <OUTPUT_DIR>/
         exp_<YYYYMMDD_HHMMSS>/
@@ -38,12 +27,6 @@ Usage:
     --max_frames      Stop after N saved frames (default: 50)
     --delay           Countdown before capture  (default: 0)
     --gyro_threshold  Rotation threshold in deg (default: 5.0)
-
-Example - 10 s delay, then record 50 frames at 2 fps:
-    python3 capture_save2jetson.py --delay 10 --save_fps 2 --max_frames 50
-
-Requirements:
-    pip install depthai numpy opencv-python
 """
 
 import argparse
@@ -56,9 +39,8 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime,timedelta
 from pathlib import Path
-
 import cv2
 import depthai as dai
 import numpy as np
@@ -74,9 +56,8 @@ DEFAULT_UTURN_THRESHOLD = 150.0  # net rotation that flags a U-turn event (~180�
 TURN_THRESHOLD_DEG      = 45.0   # net rotation that flags a regular turn (not a CLI arg)
 WRITER_QUEUE_SIZE       = 60     # buffer depth (~30s at save_fps=2)
 IMU_BUFFER_MAXLEN       = 500    # rolling IMU packet history
-
-RGB_RESOLUTION  = dai.ColorCameraProperties.SensorResolution.THE_1080_P
-MONO_RESOLUTION = dai.MonoCameraProperties.SensorResolution.THE_400_P
+RGB_SIZE                = (1920, 1080)   # CAM_A output
+MONO_SIZE               = (640,  480)    # CAM_B / CAM_C native (OV7251)
 
 # ── Graceful shutdown ──────────────────────────────────────────────────────────
 _stop_event = threading.Event()
@@ -275,21 +256,24 @@ def build_pipeline(fps: int):
     stereo.setLeftRightCheck(True)
     stereo.setExtendedDisparity(False)
     stereo.setSubpixel(True)
-
-    # postProcessing object spatialFilter
-    stereo.initialConfig.postProcessing.spatialFilter.enable = True
-    stereo.initialConfig.postProcessing.spatialFilter.holeFillingRadius = 2
-    stereo.initialConfig.postProcessing.spatialFilter.alpha = 0.5
-    stereo.initialConfig.postProcessing.spatialFilter.delta = 20
-
-
+    stereo.initialConfig.postProcessing.spatialFilter.enable = False
+    # stereo.initialConfig.postProcessing.spatialFilter.holeFillingRadius = 2
+    # stereo.initialConfig.postProcessing.spatialFilter.alpha = 0.5
+    # stereo.initialConfig.postProcessing.spatialFilter.delta = 20
     mono_left.requestFullResolutionOutput(fps=fps).link(stereo.left)
     mono_right.requestFullResolutionOutput(fps=fps).link(stereo.right)
 
-    rgb_queue   = rgb_cam.requestOutput(size=(1920, 1080), fps=fps).createOutputQueue()
-    left_queue  = stereo.rectifiedLeft.createOutputQueue()
-    right_queue = stereo.rectifiedRight.createOutputQueue()
-    depth_queue = stereo.depth.createOutputQueue()
+    sync = pipeline.create(dai.node.Sync)
+    sync.setSyncThreshold(timedelta(milliseconds=10))
+    #(default) then the node will only send a message if successfully synchronized
+    sync.setSyncAttempts(-1)
+
+    rgb_cam.requestOutput(size=(1920, 1080), fps=fps).link(sync.inputs["rgb"])
+    stereo.rectifiedLeft.link(sync.inputs["left"])
+    stereo.rectifiedRight.link(sync.inputs["right"])
+    stereo.depth.link(sync.inputs["depth"])
+
+    sync_queue = sync.out.createOutputQueue(maxSize=8, blocking=False)
 
     # IMU node
     imu = pipeline.create(dai.node.IMU)
@@ -299,7 +283,7 @@ def build_pipeline(fps: int):
     imu.setMaxBatchReports(10)
     imu_queue = imu.out.createOutputQueue(maxSize=100, blocking=False)
 
-    return pipeline, rgb_queue, left_queue, right_queue, depth_queue, imu_queue
+    return pipeline, sync_queue, imu_queue
 
 
 # ── Experiment directory setup ─────────────────────────────────────────────────
@@ -364,7 +348,7 @@ def run(args):
         "queue_size",
     ])
 
-    pipeline, q_rgb, q_left, q_right, q_depth, q_imu = build_pipeline(args.fps)
+    pipeline, q_sync, q_imu = build_pipeline(args.fps)
     pipeline.start()
 
     imu_state = ImuState()
@@ -404,15 +388,14 @@ def run(args):
                 _stop_event.set()
                 break
 
-            # Block on RGB; tryGet for HW-synced streams
-            in_rgb   = q_rgb.get()
-            in_left  = q_left.tryGet()
-            in_right = q_right.tryGet()
-            in_depth = q_depth.tryGet()
-
-            if in_left is None or in_right is None or in_depth is None:
-                dropped_count += 1
+            try:
+                grp = q_sync.get()
+            except RuntimeError:
                 continue
+            in_rgb = grp["rgb"]
+            in_left = grp["left"]
+            in_right = grp["right"]
+            in_depth = grp["depth"]
 
             # Save stereo intrinsics once using actual depth frame resolution
             if not stereo_intrinsics_saved:
@@ -438,11 +421,12 @@ def run(args):
             right_ts = in_right.getTimestampDevice().total_seconds() * 1000
             depth_ts = in_depth.getTimestampDevice().total_seconds() * 1000
             left_depth_delta = abs(left_ts - depth_ts)
+            left_rgb_delta = abs(left_ts - rgb_ts)
 
             # ── Collect IMU snapshot before resetting integrators ─────────────
             turn_event  = imu_state.max_turn_deg()  >= TURN_THRESHOLD_DEG
             uturn_event = imu_state.max_uturn_deg() >= uturn_thresh_deg
-            accel, gyro, gyro_accum, turn_accum, uturn_accum = imu_state.snapshot(rgb_ts)
+            accel, gyro, gyro_accum, turn_accum, uturn_accum = imu_state.snapshot(left_ts)
             imu_state.reset_integrator()
             if turn_event:
                 imu_state.reset_turn()
@@ -536,21 +520,17 @@ def run(args):
 
 
 def _validate_timestamps(csv_path: Path):
-    deltas = []
-    try:
-        with open(csv_path) as f:
-            for row in csv.DictReader(f):
-                deltas.append(float(row["left_depth_delta_ms"]))
-    except Exception:
+    ld_deltas, lr_deltas = [], []
+    with open(csv_path) as f:
+        for row in csv.DictReader(f):
+            ld_deltas.append(float(row["left_depth_delta_ms"]))
+            lr_deltas.append(float(row["left_rgb_delta_ms"]))
+    if not ld_deltas:
         return
-    if not deltas:
-        return
-    max_d = max(deltas)
-    avg_d = sum(deltas) / len(deltas)
-    status = "OK" if max_d < 1.0 else "FAIL - EXCEEDS 1ms LIMIT"
+    ld_max = max(ld_deltas); lr_max = max(lr_deltas)
     print(f"\n  Timestamp validation:")
-    print(f"    Max left<>depth delta : {max_d:.3f}ms  [{status}]")
-    print(f"    Avg left<>depth delta : {avg_d:.3f}ms")
+    print(f"    Max left↔depth : {ld_max:.3f}ms  [{'OK' if ld_max<1.0 else 'FAIL'}]")
+    print(f"    Max left↔rgb   : {lr_max:.3f}ms  [{'OK' if lr_max<10.0 else 'FAIL'}]")
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────

@@ -22,7 +22,7 @@ import sys
 import numpy as np
 import open3d as o3d
 from pathlib import Path
-from scipy.ndimage import median_filter
+from scipy.ndimage import median_filter, uniform_filter, generic_filter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from exp_config import (load_config, get_paths, validate_config,
@@ -258,7 +258,10 @@ def main():
         # Stereo: fill invalid pixels (depth==0 or beyond stereo range) with
         # spatial median so row-based stereo artifacts don't create stripe artefacts.
         if depth_source in ("stereo", "fused"):
-            depth, n_filled = fill_stereo_holes(depth, max_stereo_depth * 1000)
+            #depth, n_filled = fill_stereo_holes(depth, max_stereo_depth * 1000)
+            #test 01: set n_filled = 0 to disable hole filling
+            n_filled = 0
+        
             if first_proj and n_filled > 0:
                 H0, W0 = depth.shape
                 print(f"  [hole-fill] frame_{i:06d}: filled {n_filled:,} px "
@@ -293,7 +296,11 @@ def main():
             fx = fy = float(focals[i])
             cx, cy  = float(pp[i, 0]), float(pp[i, 1])
 
-        valid = raw_valid & (depth > 0) & np.isfinite(depth)
+        #valid = raw_valid & (depth > 0) & np.isfinite(depth)
+        # test 02: add neighborhood valid filtering
+        valid = (depth > 0.5) & (depth < 4.0) & np.isfinite(depth)
+        valid_ratio = uniform_filter(valid.astype(np.float32), size=5)
+        valid = valid & (valid_ratio > 0.8)
 
         # Confidence filter (DA3 / fused only)
         if conf_files[i] is not None:
@@ -304,8 +311,13 @@ def main():
             valid = valid & (conf > 0.3)
 
         # Depth outlier filter: remove pixels deviating >30% from local median
-        depth_filled_tmp = np.where(valid, depth, 0.0)
-        local_med = median_filter(depth_filled_tmp, size=11, mode="reflect")
+        # depth_filled_tmp = np.where(valid, depth, 0.0)
+        # local_med = median_filter(depth_filled_tmp, size=11, mode="reflect")
+
+        depth_for_med = np.where(valid, depth, np.nan)
+        local_med = generic_filter(depth_for_med, np.nanmedian, size=7) 
+
+
         deviation = np.abs(depth - local_med) / np.clip(local_med, 1e-6, None)
         outlier   = (local_med > 0) & (deviation > 0.3)
         n_out = int(np.sum(outlier & valid))
@@ -355,10 +367,12 @@ def main():
     print(f"\nTotal: {all_points.shape[0]:,} points")
 
     pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(all_points)
-    if all_colors:
-        pcd.colors = o3d.utility.Vector3dVector(np.concatenate(all_colors, axis=0))
-        print("  (with RGB colour)")
+    pcd.points = o3d.utility.Vector3dVector(all_points) 
+    pcd.colors = o3d.utility.Vector3dVector(np.concatenate(all_colors, axis=0))
+    print("  (with RGB colour)")
+
+    #pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=3.0)
+    #pcd, _ = pcd.remove_radius_outlier(nb_points=5, radius=0.10)
 
     o3d.io.write_point_cloud(OUTPUT_PLY, pcd)
     print(f"✅  Saved → {OUTPUT_PLY}")
