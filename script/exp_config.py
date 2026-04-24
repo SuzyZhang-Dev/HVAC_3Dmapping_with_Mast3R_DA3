@@ -31,6 +31,7 @@ DEFAULTS = {
     "extract_fps"             : "2",
     "extract_max_frames"      : "50",
     "blur_threshold"          : "1.0",
+    "warmup_skip_frames"      : "2",   # drop first N frames (oakd stereo warmup); 0 to keep all
 
     # MASt3R
     "mast3r_image_size"       : "512",
@@ -46,6 +47,19 @@ DEFAULTS = {
 
     # DA3
     "da3_model"               : "DA3-LARGE",
+
+    # Back-Projection
+    # backproj:
+    # depth_range: [0.5, 4.0]
+    # valid_filter:
+    #     window: 5
+    #     ratio_threshold: 0.8
+    # outlier_filter:
+    #     window: 7
+    #     deviation: 0.3
+    # post_processing:
+    #     sor: {enabled: true, nb_neighbors: 20, std_ratio: 2.5}
+    #     radius: {enabled: false, nb_points: 10, radius: 0.10}
 
     # Results (auto-written by scripts)
     "mast3r_pose_time_sec"    : "",   # running time
@@ -178,15 +192,29 @@ def get_frame_depth(exp_dir, frame_idx: int, depth_source: str) -> Path:
     return get_frame_dir(exp_dir, frame_idx) / filename
 
 
-def list_frame_dirs(exp_dir) -> list:
-    """Sorted list of all frame_NNNNNN directories."""
+def list_frame_dirs(exp_dir, apply_warmup_skip: bool = True) -> list:
+    """Sorted list of frame_NNNNNN directories.
+
+    If config.txt sets warmup_skip_frames=N (>0), the first N entries are
+    filtered out to drop oakd stereo warmup frames. Pass
+    apply_warmup_skip=False to bypass (e.g. for preview sheets that should
+    show every captured frame).
+    """
     frames_dir = Path(exp_dir) / "frames"
     if not frames_dir.exists():
         return []
-    return sorted([
+    dirs = sorted([
         d for d in frames_dir.iterdir()
         if d.is_dir() and d.name.startswith("frame_")
     ])
+    if apply_warmup_skip and (Path(exp_dir) / "config.txt").exists():
+        try:
+            skip = int(load_config(exp_dir).get("warmup_skip_frames", "0") or "0")
+        except Exception:
+            skip = 0
+        if skip > 0:
+            dirs = dirs[skip:]
+    return dirs
 
 
 def list_frame_images(exp_dir, input_source: str) -> list:

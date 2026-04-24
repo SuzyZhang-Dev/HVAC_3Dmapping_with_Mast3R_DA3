@@ -19,6 +19,7 @@ import os
 import re
 import struct
 import sys
+import cv2
 import numpy as np
 import open3d as o3d
 from pathlib import Path
@@ -72,7 +73,7 @@ def fill_stereo_holes(depth_mm_f32, max_valid_mm, kernel=7):
 
     Returns (filled_depth_f32, n_filled).
     """
-    import cv2
+    
     valid    = (depth_mm_f32 > 0) & (depth_mm_f32 <= max_valid_mm)
     src_u16  = np.where(valid, depth_mm_f32, 0).clip(0, 65535).astype(np.uint16)
     filled   = cv2.medianBlur(src_u16, kernel).astype(np.float32)
@@ -92,6 +93,21 @@ def main():
                         help="Comma-separated frame indices to skip (e.g. 0,24,25)")
     parser.add_argument("--max_depth", type=float, default=6.0,
                         help="Maximum stereo depth in metres (default: 6.0)")
+    parser.add_argument("--use_aligned", action="store_true",
+                        help="Use gravity-aligned poses/sparse cloud "
+                             "(poses_aligned.npy + sparse_pointcloud_aligned.ply). "
+                             "Run align_gravity.py first.")
+    parser.add_argument("--tsdf", action="store_true",
+                        help="Additionally fuse frames with a ScalableTSDFVolume "
+                             "and write dense_mesh.ply + dense_pointcloud_tsdf.ply. "
+                             "Averages out ~voxel/trunc-scale pose drift that "
+                             "creates ghost shells in naive concat output.")
+    parser.add_argument("--tsdf_voxel", type=float, default=0.03,
+                        help="TSDF voxel edge length in metres (default: 0.03)")
+    parser.add_argument("--tsdf_trunc", type=float, default=0.15,
+                        help="TSDF truncation distance in metres. Should be "
+                             "≥ pose drift magnitude to merge ghost layers "
+                             "(default: 0.15)")
     args = parser.parse_args()
 
     skip_set = set()
@@ -116,7 +132,14 @@ def main():
             print(f"[ERROR] Missing {f} — run extract_poses_mast3r.py first.")
             sys.exit(1)
 
-    poses  = np.load(mast3r_dir / "poses.npy")                     # [N,4,4] c2w
+    poses_file = "poses_aligned.npy" if args.use_aligned else "poses.npy"
+    if args.use_aligned and not (mast3r_dir / poses_file).exists():
+        print(f"[ERROR] --use_aligned but {poses_file} missing. "
+              f"Run align_gravity.py first.")
+        sys.exit(1)
+    poses  = np.load(mast3r_dir / poses_file)                      # [N,4,4] c2w
+    if args.use_aligned:
+        print(f"Using gravity-aligned poses ({poses_file})")
     focals = np.load(mast3r_dir / "focals.npy").flatten()
     pp     = np.load(mast3r_dir / "principal_points.npy")
     N      = poses.shape[0]
@@ -177,9 +200,12 @@ def main():
     stereo_scale = stereo_shift = None
 
     if depth_source in ("stereo", "fused"):
-        sparse_ply = mast3r_dir / "sparse_pointcloud.ply"
+        sparse_name = ("sparse_pointcloud_aligned.ply"
+                       if args.use_aligned else "sparse_pointcloud.ply")
+        sparse_ply = mast3r_dir / sparse_name
         if not sparse_ply.exists():
-            print("[ERROR] sparse_pointcloud.ply missing — re-run extract_poses_mast3r.py")
+            print(f"[ERROR] {sparse_name} missing — "
+                  f"run {'align_gravity.py' if args.use_aligned else 'extract_poses_mast3r.py'}")
             sys.exit(1)
 
         sparse_pts = load_sparse_ply(sparse_ply)
@@ -248,6 +274,18 @@ def main():
     image_name   = "rgb.jpg" if input_source == "video" else "mono_left.jpg"
     first_proj   = True   # for one-time diagnostics on the first projected frame
 
+    # TSDF volume: integrates per-frame depth+RGB into a voxel SDF. Multi-frame
+    # weighted averaging dilutes pose drift smaller than sdf_trunc, collapsing
+    # ghost shells into a single surface.
+    tsdf_vol = None
+    if args.tsdf:
+        tsdf_vol = o3d.pipelines.integration.ScalableTSDFVolume(
+            voxel_length=args.tsdf_voxel,
+            sdf_trunc=args.tsdf_trunc,
+            color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
+        )
+        print(f"TSDF: voxel={args.tsdf_voxel}m  trunc={args.tsdf_trunc}m")
+
     for i, depth_path in enumerate(depth_files):
         if i in skip_set:
             print(f"  frame_{i:06d}: SKIPPED")
@@ -298,25 +336,39 @@ def main():
 
         #valid = raw_valid & (depth > 0) & np.isfinite(depth)
         # test 02: add neighborhood valid filtering
-        valid = (depth > 0.5) & (depth < 4.0) & np.isfinite(depth)
-        valid_ratio = uniform_filter(valid.astype(np.float32), size=5)
-        valid = valid & (valid_ratio > 0.8)
+        valid = (depth > 0.5) & (depth < 10.0) & np.isfinite(depth)
+        valid_ratio = uniform_filter(valid.astype(np.float32), size=3)
+        valid = valid & (valid_ratio > 0.5)
+
+        # Mask out near-black pixels (stereo rectification borders). These
+        # have RGB≈0 so they produce visible black streaks in the cloud when
+        # DA3 fills depth there.
+        
+        img_path = depth_path.parent / image_name
+        rgb_bgr = cv2.imread(str(img_path)) if img_path.exists() else None
+        if rgb_bgr is not None:
+            if rgb_bgr.shape[:2] != (H, W):
+                rgb_bgr = cv2.resize(rgb_bgr, (W, H))
+            gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
+            bright_mask = gray > 10
+            # Erode once to kill 1-px halo around the black border
+            bright_mask = cv2.erode(bright_mask.astype(np.uint8),
+                                    np.ones((3, 3), np.uint8), iterations=1).astype(bool)
+            valid = valid & bright_mask
 
         # Confidence filter (DA3 / fused only)
         if conf_files[i] is not None:
-            import cv2
             conf = np.load(str(conf_files[i])).astype(np.float32)
             if conf.shape != (H, W):
                 conf = cv2.resize(conf, (W, H), interpolation=cv2.INTER_LINEAR)
             valid = valid & (conf > 0.3)
 
-        # Depth outlier filter: remove pixels deviating >30% from local median
-        # depth_filled_tmp = np.where(valid, depth, 0.0)
-        # local_med = median_filter(depth_filled_tmp, size=11, mode="reflect")
-
-        depth_for_med = np.where(valid, depth, np.nan)
-        local_med = generic_filter(depth_for_med, np.nanmedian, size=7) 
-
+        # Depth outlier filter: fast C-level median_filter. Replace invalid
+        # pixels with the global valid median so zeros don't drag local
+        # median down (avoids edge erosion around holes).
+        sentinel = float(np.median(depth[valid])) if valid.any() else 0.0
+        depth_for_med = np.where(valid, depth, sentinel).astype(np.float32)
+        local_med = median_filter(depth_for_med, size=7, mode="reflect")
 
         deviation = np.abs(depth - local_med) / np.clip(local_med, 1e-6, None)
         outlier   = (local_med > 0) & (deviation > 0.3)
@@ -332,14 +384,27 @@ def main():
         pts_w   = (pose @ pts_cam)[:3].T
         all_points.append(pts_w)
 
-        img_path = depth_path.parent / image_name
-        if img_path.exists():
-            import cv2
-            rgb = cv2.imread(str(img_path))
-            rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
-            if rgb.shape[:2] != (H, W):
-                rgb = cv2.resize(rgb, (W, H))
+        if rgb_bgr is not None:
+            rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
             all_colors.append(rgb[valid].astype(np.float64) / 255.0)
+
+        # TSDF integration (separate pass — concat output above is untouched).
+        if tsdf_vol is not None and rgb_bgr is not None:
+            # Zero out invalid pixels so TSDF doesn't carve into unobserved
+            # space. Cast to float32 metres; depth_scale=1.0 keeps units.
+            depth_for_tsdf = np.where(valid, depth, 0.0).astype(np.float32)
+            # Open3D expects 3-channel uint8 RGB (not BGR).
+            rgb_u8 = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB).astype(np.uint8)
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                o3d.geometry.Image(rgb_u8),
+                o3d.geometry.Image(depth_for_tsdf),
+                depth_scale=1.0,
+                depth_trunc=args.max_depth,
+                convert_rgb_to_intensity=False,
+            )
+            intrinsic = o3d.camera.PinholeCameraIntrinsic(W, H, fx, fy, cx, cy)
+            # Open3D extrinsic is world→camera; our pose is camera→world.
+            tsdf_vol.integrate(rgbd, intrinsic, np.linalg.inv(pose))
 
         print(f"  frame_{i:06d}: {pts_w.shape[0]:,} pts  "
               f"({100*pts_w.shape[0]/(H*W):.1f}% of image)")
@@ -371,15 +436,53 @@ def main():
     pcd.colors = o3d.utility.Vector3dVector(np.concatenate(all_colors, axis=0))
     print("  (with RGB colour)")
 
-    #pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=3.0)
-    #pcd, _ = pcd.remove_radius_outlier(nb_points=5, radius=0.10)
+    # Post-filters disabled by default: both SOR and radius filter on 9M+
+    # points take many minutes. Re-enable explicitly for small clouds, or
+    # downsample first.
+    pcd = pcd.voxel_down_sample(voxel_size=0.02)   # 2 cm
 
-    o3d.io.write_point_cloud(OUTPUT_PLY, pcd)
-    print(f"✅  Saved → {OUTPUT_PLY}")
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=3.0)
+    # pcd, _ = pcd.remove_radius_outlier(nb_points=5, radius=0.10)
+
+    # Fast numpy PLY writer (open3d's write_point_cloud is slow for 9M+ pts)
+    pts_np    = np.asarray(pcd.points, dtype=np.float32)
+    colors_np = (np.asarray(pcd.colors) * 255).clip(0, 255).astype(np.uint8)
+    n_out     = pts_np.shape[0]
+    header = (
+        f"ply\nformat binary_little_endian 1.0\nelement vertex {n_out}\n"
+        "property float x\nproperty float y\nproperty float z\n"
+        "property uchar red\nproperty uchar green\nproperty uchar blue\n"
+        "end_header\n").encode()
+    dt = np.dtype([("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+                   ("r", "u1"), ("g", "u1"), ("b", "u1")])
+    arr = np.empty(n_out, dtype=dt)
+    arr["x"], arr["y"], arr["z"] = pts_np.T
+    arr["r"], arr["g"], arr["b"] = colors_np.T
+    with open(OUTPUT_PLY, "wb") as f:
+        f.write(header)
+        f.write(arr.tobytes())
+    print(f"✅  Saved → {OUTPUT_PLY}  ({n_out:,} pts)")
+
+    # ── TSDF extraction (mesh + point cloud) ─────────────────────────────────
+    mesh_out = None
+    if tsdf_vol is not None:
+        mesh = tsdf_vol.extract_triangle_mesh()
+        mesh.compute_vertex_normals()
+        mesh_path = paths["final_dir"] / "dense_mesh.ply"
+        o3d.io.write_triangle_mesh(str(mesh_path), mesh)
+        print(f"✅  Saved → {mesh_path}  "
+              f"({len(mesh.vertices):,} verts, {len(mesh.triangles):,} tris)")
+
+        tsdf_pcd = tsdf_vol.extract_point_cloud()
+        pcd_tsdf_path = paths["final_dir"] / "dense_pointcloud_tsdf.ply"
+        o3d.io.write_point_cloud(str(pcd_tsdf_path), tsdf_pcd)
+        print(f"✅  Saved → {pcd_tsdf_path}  ({len(tsdf_pcd.points):,} pts)")
+        mesh_out = mesh
 
     if not args.no_viewer:
         print("Opening Open3D viewer... (close window to continue)")
-        o3d.visualization.draw_geometries([pcd], window_name="Dense Point Cloud")
+        geoms = [pcd] if mesh_out is None else [mesh_out]
+        o3d.visualization.draw_geometries(geoms, window_name="Dense Reconstruction")
 
     print(f"\nNext step:\n  python script/evaluate_quality.py --exp_dir {args.exp_dir}")
 

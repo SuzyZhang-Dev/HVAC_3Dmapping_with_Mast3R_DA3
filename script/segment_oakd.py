@@ -195,7 +195,7 @@ def main():
     args = parser.parse_args()
 
     exp_dir    = Path(args.exp_dir)
-    frame_dirs = list_frame_dirs(args.exp_dir)
+    frame_dirs = list_frame_dirs(args.exp_dir, apply_warmup_skip=False)
     if not frame_dirs:
         print(f"[ERROR] No frame bundles found in {exp_dir}")
         sys.exit(1)
