@@ -155,7 +155,7 @@ async def capture_start(
         raise HTTPException(status_code=409, detail="Capture already running")
 
     cmd = [
-        PYTHON, CAPTURE_SCRIPT,
+        PYTHON, "-u", CAPTURE_SCRIPT,
         "--output",          OUTPUT_DIR,
         "--fps",             str(fps),
         "--save_fps",        str(save_fps),

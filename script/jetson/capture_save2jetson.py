@@ -56,6 +56,7 @@ DEFAULT_UTURN_THRESHOLD = 150.0  # net rotation that flags a U-turn event (~180�
 TURN_THRESHOLD_DEG      = 45.0   # net rotation that flags a regular turn (not a CLI arg)
 WRITER_QUEUE_SIZE       = 60     # buffer depth (~30s at save_fps=2)
 IMU_BUFFER_MAXLEN       = 500    # rolling IMU packet history
+UTURN_WINDOW_S          = 5.0    # sliding-window length for U-turn detection
 RGB_SIZE                = (1920, 1080)   # CAM_A output
 MONO_SIZE               = (640,  480)    # CAM_B / CAM_C native (OV7251)
 
@@ -118,8 +119,10 @@ class ImuState:
         self.gyro_accum_deg  = {"x": 0.0, "y": 0.0, "z": 0.0}
         # Net rotation since last regular turn (≥TURN_THRESHOLD_DEG) — resets on turn
         self.turn_accum_deg  = {"x": 0.0, "y": 0.0, "z": 0.0}
-        # Net rotation since last U-turn (≥uturn_threshold) — resets on U-turn only
-        self.uturn_accum_deg = {"x": 0.0, "y": 0.0, "z": 0.0}
+        # Sliding window of (ts_s, dx, dy, dz) gyro integrations within
+        # UTURN_WINDOW_S — used to detect a *fast* U-turn while staying immune
+        # to slow accumulation across multiple L-turns (e.g. loop-shaped runs).
+        self.uturn_window: collections.deque = collections.deque()
         self._last_gyro_ts_s: float | None = None
 
     def reset_integrator(self):
@@ -130,29 +133,33 @@ class ImuState:
         with self.lock:
             self.turn_accum_deg = {"x": 0.0, "y": 0.0, "z": 0.0}
 
-    def reset_uturn(self):
-        with self.lock:
-            self.uturn_accum_deg = {"x": 0.0, "y": 0.0, "z": 0.0}
+    def _uturn_window_sum(self) -> dict:
+        return {
+            "x": sum(e[1] for e in self.uturn_window),
+            "y": sum(e[2] for e in self.uturn_window),
+            "z": sum(e[3] for e in self.uturn_window),
+        }
 
     def snapshot(self, frame_ts_ms: float):
         """
-        Return (accel, gyro, gyro_integrated_deg, turn_accum_deg, uturn_accum_deg).
+        Return (accel, gyro, gyro_integrated_deg, turn_accum_deg, uturn_window_deg).
+        uturn_window_deg is the net rotation in the trailing UTURN_WINDOW_S seconds.
         All values are plain dicts safe for json.dump.
         Returns None sensor values if buffer is empty.
         """
         with self.lock:
-            accum       = {k: v for k, v in self.gyro_accum_deg.items()}
-            turn_accum  = {k: v for k, v in self.turn_accum_deg.items()}
-            uturn_accum = {k: v for k, v in self.uturn_accum_deg.items()}
+            accum        = {k: v for k, v in self.gyro_accum_deg.items()}
+            turn_accum   = {k: v for k, v in self.turn_accum_deg.items()}
+            uturn_window = self._uturn_window_sum()
             if not self.buffer:
-                return None, None, accum, turn_accum, uturn_accum
+                return None, None, accum, turn_accum, uturn_window
             best = min(self.buffer, key=lambda p: abs(p["ts_ms"] - frame_ts_ms))
             return (
                 {k: best["accel"][k] for k in "xyz"},
                 {k: best["gyro"][k]  for k in "xyz"},
                 accum,
                 turn_accum,
-                uturn_accum,
+                uturn_window,
             )
 
     def max_accum_deg(self) -> float:
@@ -165,7 +172,8 @@ class ImuState:
 
     def max_uturn_deg(self) -> float:
         with self.lock:
-            return max(abs(v) for v in self.uturn_accum_deg.values())
+            s = self._uturn_window_sum()
+            return max(abs(s["x"]), abs(s["y"]), abs(s["z"]))
 
 
 # ── IMU reader thread ──────────────────────────────────────────────────────────
@@ -198,15 +206,16 @@ def imu_reader_thread(imu_queue, imu_state: ImuState):
                             dx = math.degrees(gyro.x * dt)
                             dy = math.degrees(gyro.y * dt)
                             dz = math.degrees(gyro.z * dt)
-                            imu_state.gyro_accum_deg["x"]  += dx
-                            imu_state.gyro_accum_deg["y"]  += dy
-                            imu_state.gyro_accum_deg["z"]  += dz
-                            imu_state.turn_accum_deg["x"]  += dx
-                            imu_state.turn_accum_deg["y"]  += dy
-                            imu_state.turn_accum_deg["z"]  += dz
-                            imu_state.uturn_accum_deg["x"] += dx
-                            imu_state.uturn_accum_deg["y"] += dy
-                            imu_state.uturn_accum_deg["z"] += dz
+                            imu_state.gyro_accum_deg["x"] += dx
+                            imu_state.gyro_accum_deg["y"] += dy
+                            imu_state.gyro_accum_deg["z"] += dz
+                            imu_state.turn_accum_deg["x"] += dx
+                            imu_state.turn_accum_deg["y"] += dy
+                            imu_state.turn_accum_deg["z"] += dz
+                            imu_state.uturn_window.append((gyro_ts_s, dx, dy, dz))
+                            cutoff = gyro_ts_s - UTURN_WINDOW_S
+                            while imu_state.uturn_window and imu_state.uturn_window[0][0] < cutoff:
+                                imu_state.uturn_window.popleft()
                     imu_state._last_gyro_ts_s = gyro_ts_s
                     imu_state.buffer.append(entry)
 
@@ -426,14 +435,14 @@ def run(args):
             # ── Collect IMU snapshot before resetting integrators ─────────────
             turn_event  = imu_state.max_turn_deg()  >= TURN_THRESHOLD_DEG
             uturn_event = imu_state.max_uturn_deg() >= uturn_thresh_deg
-            accel, gyro, gyro_accum, turn_accum, uturn_accum = imu_state.snapshot(left_ts)
+            accel, gyro, gyro_accum, turn_accum, uturn_window = imu_state.snapshot(left_ts)
             imu_state.reset_integrator()
             if turn_event:
                 imu_state.reset_turn()
             if uturn_event:
-                imu_state.reset_uturn()
                 print(f"[capture] U-TURN detected at frame_{saved_count:06d}  "
-                      f"net_rot={max(abs(v) for v in uturn_accum.values()):.1f} deg")
+                      f"window_rot={max(abs(v) for v in uturn_window.values()):.1f} deg "
+                      f"over {UTURN_WINDOW_S:.1f}s")
 
             null_vec = {"x": None, "y": None, "z": None}
             imu_payload = {
@@ -442,7 +451,8 @@ def run(args):
                 "gyro":                  gyro  if gyro  is not None else null_vec,
                 "gyro_integrated_deg":   {k: round(v, 6) for k, v in gyro_accum.items()},
                 "turn_accum_deg":        {k: round(v, 3) for k, v in turn_accum.items()},
-                "uturn_accum_deg":       {k: round(v, 3) for k, v in uturn_accum.items()},
+                "uturn_window_deg":      {k: round(v, 3) for k, v in uturn_window.items()},
+                "uturn_window_sec":      UTURN_WINDOW_S,
                 "motion_trigger":        motion_trigger,
                 "turn_event":            turn_event,
                 "uturn_event":           uturn_event,
