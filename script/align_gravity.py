@@ -79,17 +79,28 @@ def parse_imu_json(imu_path):
 
 
 def detect_static_frames(frame_dirs, motion_thr_deg):
-    """Frames whose per-frame gyro integrated rotation is below threshold."""
+    """Frames whose per-frame gyro angular delta is below threshold (degrees).
+
+    `gyro_integrated_deg` in imu.json is cumulative since capture start, so
+    raw values grow unboundedly. We use the delta between consecutive frames
+    as the instantaneous motion estimate. Frame 0 is excluded (no baseline).
+    """
     static = []
+    prev_accum = None
     for i, d in enumerate(frame_dirs):
         imu_path = d / "imu.json"
         if not imu_path.exists():
+            prev_accum = None
             continue
         _, accum = parse_imu_json(imu_path)
         if accum is None:
+            prev_accum = None
             continue
-        if np.max(np.abs(accum)) < motion_thr_deg:
-            static.append(i)
+        if prev_accum is not None:
+            delta_max = float(np.max(np.abs(accum - prev_accum)))
+            if delta_max < motion_thr_deg:
+                static.append(i)
+        prev_accum = accum
     return static
 
 

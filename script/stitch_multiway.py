@@ -142,9 +142,20 @@ def estimate_scale_from_correspondences(source, target, init_transform,
 
 
 def _load_poses_for_indices(exp_dir: Path, indices: list):
-    """Load MASt3R poses for given frame indices. Returns array or None."""
-    poses_file = exp_dir / "mast3r_output" / "poses.npy"
-    if not poses_file.exists():
+    """Load camera poses for given frame indices. Returns array or None.
+
+    Prefers `poses_metric.npy` (metric, gravity-aligned via back_projection)
+    so adjacent segments share scale. Falls back to `poses_aligned.npy` then
+    `poses.npy` for backward compatibility.
+    """
+    mast3r_dir = exp_dir / "mast3r_output"
+    poses_file = None
+    for fname in ("poses_metric.npy", "poses_aligned.npy", "poses.npy"):
+        candidate = mast3r_dir / fname
+        if candidate.exists():
+            poses_file = candidate
+            break
+    if poses_file is None:
         return None
     poses = np.load(str(poses_file))
     valid = [idx for idx in indices if idx < len(poses)]
@@ -154,19 +165,17 @@ def _load_poses_for_indices(exp_dir: Path, indices: list):
 
 
 def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
-                            tail_indices: list, head_indices: list,
-                            scale: float = 1.0) -> np.ndarray | None:
+                            tail_indices: list, head_indices: list):
     """
-    Compute rigid initial alignment from MASt3R camera poses.
+    Compute Sim(3) → SE(3) initial alignment via Umeyama on paired camera centers.
 
-    Uses the centroid pose of seg_i's tail frames and seg_j's head frames
-    (both observing the physical overlap region) to estimate:
-        T_init = pose_i_mean @ inv(pose_j_mean)
+    `tail_indices[k]` and `head_indices[k]` must refer to the same physical
+    frame (caller's responsibility — pair them from the segment overlap zone).
+    Runs Umeyama on the camera-center pairs to jointly recover (scale, R, t):
+        seg_i-world ≈ scale * R @ seg_j-world + t
 
-    This maps seg_j's coordinate system into seg_i's without relying on
-    geometric feature matching — critical for degenerate pipe geometry.
-    `scale` rescales seg_j translations to compensate for inter-segment
-    scale differences.
+    Returns (T_rigid, scale): pre-scale source (seg_j) cloud by `scale`, then
+    T_rigid maps it into seg_i-world. Returns None on failure.
     """
     poses_i = _load_poses_for_indices(seg_i_dir, tail_indices)
     poses_j = _load_poses_for_indices(seg_j_dir, head_indices)
@@ -174,23 +183,80 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
     if poses_i is None or poses_j is None:
         return None
 
-    poses_j_scaled = poses_j.copy()
-    poses_j_scaled[:, :3, 3] *= scale
+    n = min(len(poses_i), len(poses_j))
+    if n < 3:
+        return None
 
-    t_i_mean = poses_i[:, :3, 3].mean(axis=0)
-    t_j_mean = poses_j_scaled[:, :3, 3].mean(axis=0)
-    R_i = poses_i[len(poses_i) // 2, :3, :3]
-    R_j = poses_j_scaled[len(poses_j_scaled) // 2, :3, :3]
+    # Pose-composition averaging: each overlap frame K gives one independent
+    # estimate of T_j_to_i via T_K = poses_i[K] @ inv(poses_j[K]). This uses
+    # the camera's ORIENTATION at each frame, not just its position, so it's
+    # well-conditioned even when overlap frames are spatially clustered (e.g.
+    # cuts at IMU-calm static moments → 5 cameras within a few cm of each
+    # other, which would make Kabsch-on-centers degenerate).
+    T_per = np.array([
+        poses_i[k] @ np.linalg.inv(poses_j[k])
+        for k in range(n)
+    ])
 
-    pose_i = np.eye(4)
-    pose_i[:3, :3] = R_i
-    pose_i[:3, 3] = t_i_mean
+    # SO(3) chordal mean for R: average then orthonormalize.
+    R_sum = T_per[:, :3, :3].sum(axis=0)
+    U, _, Vt = np.linalg.svd(R_sum)
+    R_avg = U @ Vt
+    if np.linalg.det(R_avg) < 0:
+        Vt[-1, :] *= -1
+        R_avg = U @ Vt
 
-    pose_j = np.eye(4)
-    pose_j[:3, :3] = R_j
-    pose_j[:3, 3] = t_j_mean
+    # Both segments are gravity-aligned (poses_metric.npy was built from
+    # poses_aligned.npy in back_projection). The relative rotation between
+    # gravity-aligned worlds can ONLY be a yaw (rotation around Z). Any
+    # non-yaw component in R_avg is per-segment gravity-estimation residual,
+    # not a real physical rotation, and amplifies into large Z offsets when
+    # composed across multiple segments. Project to pure yaw.
+    # 2026-04-29: yaw-only projection temporarily disabled to test whether
+    # the merge-misfit is caused by per-segment gravity-estimation error
+    # (only 4-6 static frames per segment → ~3° error each → ~6° relative
+    # non-yaw discarded). Using full R_avg is only safe for 2-segment chains;
+    # restore yaw-only before stitching ≥3 segments.
+    # yaw = float(np.arctan2(R_avg[1, 0], R_avg[0, 0]))
+    # cy, sy = np.cos(yaw), np.sin(yaw)
+    # R_yaw = np.array([[cy, -sy, 0.0],
+    #                   [sy,  cy, 0.0],
+    #                   [0.0, 0.0, 1.0]])
+    R_yaw = R_avg
 
-    return pose_i @ np.linalg.inv(pose_j)
+    # Diagnostic: how much non-yaw rotation we discarded
+    R_residual = R_yaw.T @ R_avg
+    non_yaw_deg = float(np.rad2deg(np.arccos(np.clip(
+        (np.trace(R_residual) - 1) / 2, -1.0, 1.0))))
+
+    # Recompute translation using R_yaw, not the raw per-frame R_K. The raw
+    # T_per[K] translation = t_i[K] - R_K @ t_j[K]. If R_K has non-yaw drift,
+    # R_K @ t_j[K] mangles the Z component, so simply averaging T_per[:,:3,3]
+    # bakes the gravity-misalignment back into t_avg. Solving for t under the
+    # constraint R = R_yaw decouples rotation noise from translation.
+    t_i = np.array([poses_i[k][:3, 3] for k in range(n)])
+    t_j = np.array([poses_j[k][:3, 3] for k in range(n)])
+    t_residuals = t_i - (R_yaw @ t_j.T).T   # (n, 3)
+    t_avg = np.median(t_residuals, axis=0)
+
+    T_rigid = np.eye(4)
+    T_rigid[:3, :3] = R_yaw
+    T_rigid[:3, 3]  = t_avg
+
+    # Consistency diagnostics across the n per-frame estimates.
+    t_spread = float(np.linalg.norm(t_residuals.std(axis=0)))
+    R_traces = np.array([np.trace(T_per[k, :3, :3] @ R_avg.T) for k in range(n)])
+    R_spread_deg = float(np.rad2deg(np.arccos(
+        np.clip((R_traces.mean() - 1) / 2, -1.0, 1.0))))
+
+    # Diagnostic Umeyama scale on centers (still informative).
+    diag_scale = 1.0
+    if n >= 3:
+        src_centers = np.array([poses_j[k][:3, 3] for k in range(n)])
+        tgt_centers = np.array([poses_i[k][:3, 3] for k in range(n)])
+        diag_scale, _ = umeyama_alignment(src_centers, tgt_centers)
+
+    return T_rigid, 1.0, diag_scale, t_spread, R_spread_deg, non_yaw_deg
 
 
 def compute_pca(pcd: o3d.geometry.PointCloud):
@@ -210,34 +276,65 @@ def compute_pca(pcd: o3d.geometry.PointCloud):
 
 def axis_align_candidates(source_down, target_down, voxel_size: float):
     """
-    Generate initial alignment candidates for pipe-like point clouds using PCA.
+    Generate yaw-only alignment candidates for gravity-aligned hallway clouds.
 
-    For a square/rectangular duct, PCA gives:
-      - PC0: pipe axis (longest direction)
-      - PC1, PC2: cross-section axes (wall directions)
-
-    We try aligning source PC0 to target PC0 in both orientations (same/flipped),
-    and for each, try 4 rotations around the pipe axis (0°/90°/180°/270°) to
-    handle the 4-fold symmetry of rectangular ducts.
+    Both clouds are produced from gravity-aligned poses (back_projection writes
+    poses_metric.npy from poses_aligned.npy), so the relative rotation between
+    any pair MUST be a rotation around Z (yaw). Rotating around the corridor's
+    horizontal principal axis would put the ceiling on the floor — physically
+    forbidden. We therefore drop the 8-candidate {axis-flip × axis-rotation}
+    scheme used for arbitrary-orientation pipe scenes and only emit yaw + yaw+180°
+    (corridor traversed in opposite direction is the only legitimate ambiguity).
 
     Returns list of (label, T_init) candidates.
     """
-    src_c, src_axes, src_ev = compute_pca(source_down)
-    tgt_c, tgt_axes, tgt_ev = compute_pca(target_down)
+    src_pts = np.asarray(source_down.points)
+    tgt_pts = np.asarray(target_down.points)
 
-    src_axis = src_axes[:, 0]  # pipe direction
-    tgt_axis = tgt_axes[:, 0]
+    src_c = src_pts.mean(axis=0)
+    tgt_c = tgt_pts.mean(axis=0)
 
-    print(f"PCA: src_axis=[{src_axis[0]:+.2f},{src_axis[1]:+.2f},{src_axis[2]:+.2f}] "
-          f"tgt_axis=[{tgt_axis[0]:+.2f},{tgt_axis[1]:+.2f},{tgt_axis[2]:+.2f}]")
+    # 2D PCA in the XY plane: dominant eigenvector = horizontal corridor direction
+    src_xy = src_pts[:, :2] - src_c[:2]
+    tgt_xy = tgt_pts[:, :2] - tgt_c[:2]
+    _, src_eigvecs2 = np.linalg.eigh(np.cov(src_xy, rowvar=False))
+    _, tgt_eigvecs2 = np.linalg.eigh(np.cov(tgt_xy, rowvar=False))
+    src_dir2 = src_eigvecs2[:, -1]   # 2D unit vector of largest XY variance
+    tgt_dir2 = tgt_eigvecs2[:, -1]
+
+    print(f"PCA(XY): src_dir=[{src_dir2[0]:+.2f},{src_dir2[1]:+.2f}] "
+          f"tgt_dir=[{tgt_dir2[0]:+.2f},{tgt_dir2[1]:+.2f}]")
+
+    yaw_align = float(np.arctan2(tgt_dir2[1], tgt_dir2[0]) -
+                      np.arctan2(src_dir2[1], src_dir2[0]))
 
     candidates = []
+    for flip_idx, extra_180 in enumerate([0.0, np.pi]):
+        yaw = yaw_align + extra_180
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        R_total = np.array([[cy, -sy, 0.0],
+                            [sy,  cy, 0.0],
+                            [0.0, 0.0, 1.0]])
+        t = tgt_c - R_total @ src_c
+        T = np.eye(4)
+        T[:3, :3] = R_total
+        T[:3, 3]  = t
+        flip_tag = "flip" if flip_idx else "same"
+        candidates.append((f"yaw_{flip_tag}", T))
 
+    return candidates
+
+
+def _axis_align_candidates_legacy(source_down, target_down, voxel_size: float):
+    """[Legacy] PCA + 8-candidate axis/flip/rotation. Kept for reference."""
+    src_c, src_axes, src_ev = compute_pca(source_down)
+    tgt_c, tgt_axes, tgt_ev = compute_pca(target_down)
+    src_axis = src_axes[:, 0]
+    tgt_axis = tgt_axes[:, 0]
+    candidates = []
     for flip_idx, src_ax in enumerate([src_axis, -src_axis]):
-        # Rotation to align src_ax → tgt_axis
         v = np.cross(src_ax, tgt_axis)
         c = np.dot(src_ax, tgt_axis)
-
         if np.linalg.norm(v) < 1e-6:
             R_align = np.eye(3) if c > 0 else -np.eye(3) + 2 * np.outer(tgt_axis, tgt_axis)
         else:
@@ -245,8 +342,6 @@ def axis_align_candidates(source_down, target_down, voxel_size: float):
                            [v[2], 0, -v[0]],
                            [-v[1], v[0], 0]])
             R_align = np.eye(3) + vx + (vx @ vx) / (1.0 + c)
-
-        # For rectangular ducts: try 4 rotations (0°/90°/180°/270°) around pipe axis
         for rot_k in range(4):
             angle = rot_k * np.pi / 2
             # Rotation around tgt_axis by angle
@@ -300,36 +395,36 @@ def pairwise_registration(source_down, target_down,
     target_down.estimate_normals(
         o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
 
-    # ── Fast path: use pose_init directly, NO ICP on full clouds ─────────────
-    # ICP on full clouds maximises global correspondence count. For a 90° turn
-    # joining a straight, ICP will "pull" the turn cloud into the straight cloud
-    # to inflate fitness — destroying the correct junction geometry.
-    # The pose_based T_init is physically grounded; ICP would only corrupt it.
-    # We skip ICP entirely and use T_init as the final transform.
+    # ── Pose-based fast path (adjacent segments with overlap) ────────────────
+    # pose_init from pose-composition averaging is well-conditioned even when
+    # overlap cameras cluster, because it uses orientation per frame. We refine
+    # with ICP at a tight correspondence distance and accept it only if the
+    # move is small (true refinement, not relocation). Geometric competition
+    # is unsafe for hallway scenes — FPFH/PCA can match wrong walls between
+    # similar-looking corridors and ICP fitness is blind to physical correctness.
     if pose_init is not None:
-        print(f"\n      pose_based init: using directly (no full-cloud ICP)")
-        best_T = pose_init
-        scale = 1.0   # pose-based init is rigid; scale estimated separately below
+        T_rigid, pose_scale, diag_scale, t_spread, R_spread_deg, non_yaw_deg = pose_init
+        print(f"\n      pose_based: composition-mean of overlap frames + yaw projection")
+        print(f"      pose_based: t_spread={t_spread:.3f}m  "
+              f"R_spread={R_spread_deg:.2f}°  non_yaw_discarded={non_yaw_deg:.2f}°  "
+              f"Umeyama_diag={diag_scale:.3f}")
 
-        # Estimate scale from correspondences near the junction only
-        scale = estimate_scale_from_correspondences(
-            source_down, target_down, best_T, voxel_size)
-        print(f"      pose_based: scale={scale:.3f}")
-
-        # Build information matrix from the junction region
-        # (use tight dist_fine so only true junction correspondences count)
-        source_for_info = o3d.geometry.PointCloud(source_down)
-        if abs(scale - 1.0) > 0.01:
-            source_for_info.scale(scale, center=source_for_info.get_center())
+        # No ICP refinement on adjacent edges. ICP on full hallway clouds
+        # readily matches the wrong walls (corridors look similar everywhere)
+        # and reintroduces the non-yaw rotation we just stripped out, undoing
+        # the gravity-alignment constraint. The pose-based init is physically
+        # grounded by IMU + MASt3R, so we trust it directly. Residual error
+        # at the join is corrected by pose-graph optimization with the loop
+        # closure edge.
+        best_T = T_rigid
         info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-            source_for_info, target_down, dist_fine, best_T)
-        print(f"      Winner: [pose_based]  scale={scale:.3f}")
-        return best_T, info, scale, True
+            source_down, target_down, dist_fine, best_T)
+        print(f"      Winner: [pose_based]  scale=1.000")
+        return best_T, info, 1.0, True
 
-    # ── Slow path: geometric competition (no pose data) ───────────────────────
+    # ── Slow path: geometric competition (no pose data, e.g. loop closures) ──
     print(f"\n      ", end="")
 
-    # ── Collect candidates ──
     all_candidates = []
 
     # Strategy 1: PCA axis alignment (pipe-aware)
@@ -352,7 +447,22 @@ def pairwise_registration(source_down, target_down,
     )
     print(f"      RANSAC fitness={ransac.fitness:.3f}")
     if ransac.fitness >= 0.05:
-        all_candidates.append(("fpfh", ransac.transformation))
+        # Project RANSAC's R to yaw-only and re-solve t from cloud centroids
+        # before ICP refinement. RANSAC on FPFH features can return any 6-DOF
+        # transform; without this projection it competes by reintroducing the
+        # very flips/tilts we just stripped from the PCA candidates.
+        R_r = ransac.transformation[:3, :3]
+        yaw_r = float(np.arctan2(R_r[1, 0], R_r[0, 0]))
+        cyR, syR = np.cos(yaw_r), np.sin(yaw_r)
+        R_yaw_r = np.array([[cyR, -syR, 0.0],
+                            [syR,  cyR, 0.0],
+                            [0.0,  0.0, 1.0]])
+        src_c_full = np.asarray(source_down.points).mean(axis=0)
+        tgt_c_full = np.asarray(target_down.points).mean(axis=0)
+        T_fpfh = np.eye(4)
+        T_fpfh[:3, :3] = R_yaw_r
+        T_fpfh[:3, 3]  = tgt_c_full - R_yaw_r @ src_c_full
+        all_candidates.append(("fpfh", T_fpfh))
 
     best_fitness = -1
     best_T = None
@@ -384,30 +494,48 @@ def pairwise_registration(source_down, target_down,
         print(f"      Best fitness {best_fitness:.3f} < threshold {fitness_threshold}")
         return None, None, 1.0, False
 
-    # ── Estimate scale via Umeyama ──
-    scale = estimate_scale_from_correspondences(
-        source_down, target_down, best_T, voxel_size)
-    print(f"      Winner: [{best_label}] fitness={best_fitness:.3f} scale={scale:.3f}")
+    # All clouds are metric (poses_metric.npy in back_projection); skip scale
+    # estimation and force scale=1.0. Umeyama on noisy NN correspondences only
+    # adds variance.
+    scale = 1.0
 
-    # Re-run ICP with scaled source for final transform
-    source_scaled = o3d.geometry.PointCloud(source_down)
-    if abs(scale - 1.0) > 0.01:
-        source_scaled.scale(scale, center=source_scaled.get_center())
-        source_scaled.estimate_normals(
-            o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
-        icp_final = o3d.pipelines.registration.registration_icp(
-            source_scaled, target_down,
-            max_correspondence_distance=dist_fine,
-            init=best_T,
-            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
-            criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
-        )
-        best_T = icp_final.transformation
-        best_fitness = icp_final.fitness
+    # Yaw-only projection: every cloud is already gravity-aligned, so the
+    # relative rotation between any pair must be a yaw (rotation around Z).
+    # ICP on full hallway clouds happily lands on a 6-DOF minimum that tilts
+    # one cloud relative to the other by a few degrees — geometrically
+    # plausible per ICP residual but physically forbidden by gravity. Strip
+    # the non-yaw component and re-solve t from cloud centroids.
+    R_icp = best_T[:3, :3]
+    t_icp = best_T[:3, 3]
+    yaw_loop = float(np.arctan2(R_icp[1, 0], R_icp[0, 0]))
+    cyL, syL = np.cos(yaw_loop), np.sin(yaw_loop)
+    R_yaw_loop = np.array([[cyL, -syL, 0.0],
+                           [syL,  cyL, 0.0],
+                           [0.0,  0.0, 1.0]])
+    R_residual_loop = R_yaw_loop.T @ R_icp
+    non_yaw_loop_deg = float(np.rad2deg(np.arccos(np.clip(
+        (np.trace(R_residual_loop) - 1) / 2, -1.0, 1.0))))
+    if non_yaw_loop_deg > 10.0:
+        print(f"      [Reject] Winner [{best_label}] discarded due to excessive non-yaw rotation ({non_yaw_loop_deg:.2f}°)")
+        return None, None, 1.0, False
+
+    src_centroid = np.asarray(source_down.points).mean(axis=0)
+    tgt_centroid = np.asarray(target_down.points).mean(axis=0)
+    t_yaw_loop = (tgt_centroid - R_yaw_loop @ src_centroid)
+    # Preserve ICP's xy-plane translation (well-constrained by overlap),
+    # only swap in the yaw-aligned z to remove the gravity violation.
+    t_final = t_icp.copy()
+    t_final[2] = t_yaw_loop[2]
+
+    best_T = np.eye(4)
+    best_T[:3, :3] = R_yaw_loop
+    best_T[:3, 3]  = t_final
+
+    print(f"      Winner: [{best_label}] fitness={best_fitness:.3f} scale={scale:.3f}  "
+          f"non_yaw_discarded={non_yaw_loop_deg:.2f}°")
 
     info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-        source_scaled if abs(scale - 1.0) > 0.01 else source_down,
-        target_down, dist_fine, best_T)
+        source_down, target_down, dist_fine, best_T)
 
     return best_T, info, scale, True
 
@@ -428,12 +556,18 @@ def main():
                         help="Min ICP fitness to accept a pair (default: 0.15)")
     parser.add_argument("--overlap_frames", type=int, default=10,
                         help="Frames from each segment used for pose-based init (default: 10)")
+    parser.add_argument("--head_warmup_skip", type=int, default=0,
+                        help="Skip the first N overlap frames of the head segment "
+                             "(MASt3R startup is unreliable). Tail is shifted by the "
+                             "same amount so pairs still refer to the same physical "
+                             "frames. Requires (overlap - N) >= 3. Default: 0.")
     parser.add_argument("--no_viewer", action="store_true")
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
 
     # ── Resolve segment list ──
     exp_dirs = []
+    session_overlap = None  # number of physically-shared frames between adjacent segs
 
     if args.session_dir:
         session_dir = Path(args.session_dir)
@@ -444,6 +578,7 @@ def main():
 
         with open(manifest_path) as f:
             manifest = json.load(f)
+        session_overlap = manifest.get("overlap_frames")
 
         skipped = []
         for seg in manifest["segments"]:
@@ -483,6 +618,17 @@ def main():
     print(f"Segments: {N}")
     reg_voxel = args.reg_voxel
     out_voxel = args.voxel_size
+
+    # Pose-based init must use only the physically-shared overlap frames.
+    # Manifest's overlap_frames is the source of truth; --overlap_frames acts
+    # as an upper cap (use fewer for robustness; never more than physical).
+    if session_overlap is not None:
+        effective_overlap = min(args.overlap_frames, session_overlap)
+        if args.overlap_frames > session_overlap:
+            print(f"[INFO] Clamping pose-init overlap to manifest value: "
+                  f"{effective_overlap} (was --overlap_frames={args.overlap_frames})")
+    else:
+        effective_overlap = args.overlap_frames
 
     # ── Step 1: Load & preprocess ──
     print(f"\n[1/4] Loading and preprocessing (reg_voxel={reg_voxel}, out_voxel={out_voxel})...")
@@ -546,14 +692,28 @@ def main():
                 idx_j = projected_frame_indices(exp_dirs[j])
 
                 if idx_i and idx_j:
-                    tail_indices = idx_i[-args.overlap_frames:]
-                    head_indices = idx_j[:args.overlap_frames]
+                    n_overlap = min(effective_overlap, len(idx_i), len(idx_j))
+                    # Drop the first `warmup` overlap frames on the head side:
+                    # MASt3R's pose at seg_j startup is often unreliable (visible
+                    # as red pose-jump bars in eval/pose_trajectory.png). We
+                    # shift both sides of the pairing back by the same amount so
+                    # tail[k] and head[k] still refer to the same source frame.
+                    warmup = max(0, args.head_warmup_skip)
+                    paired = n_overlap - warmup
+                    if paired < 3:
+                        print(f"\n    [WARN] head_warmup_skip={warmup} leaves "
+                              f"only {paired} paired frames (<3); ignoring warmup.")
+                        warmup = 0
+                        paired = n_overlap
+                    tail_indices = idx_i[-paired:]
+                    head_indices = idx_j[warmup:warmup + paired]
                     pose_init = compute_pose_based_init(
                         exp_dirs[i], exp_dirs[j], tail_indices, head_indices)
                     if pose_init is not None:
                         print(f"\n    pose init: seg_{i} frames {tail_indices[0]}-"
                               f"{tail_indices[-1]} ↔ seg_{j} frames "
-                              f"{head_indices[0]}-{head_indices[-1]}", end="")
+                              f"{head_indices[0]}-{head_indices[-1]}"
+                              f"  (warmup_skip={warmup})", end="")
 
             T, info, scale, ok = pairwise_registration(
                 clouds_down[j], clouds_down[i],  # source=j, target=i

@@ -37,7 +37,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from exp_config import load_config, list_frame_dirs
+from exp_config import load_config, list_frame_dirs, update_config
 
 # ── Contact sheet constants ────────────────────────────────────────────────────
 PREVIEW_COLS      = 8
@@ -127,13 +127,17 @@ def auto_cuts(frame_dirs: list, segment_frames: int) -> list:
 
 # ── Session builder ────────────────────────────────────────────────────────────
 def build_segments(frame_dirs: list, cuts: list, overlap: int,
-                   source_exp_dir: Path, session_dir: Path):
+                   source_exp_dir: Path, session_dir: Path,
+                   source_warmup_skip: int = 0):
     ts             = datetime.now().strftime("%Y%m%d_%H%M%S")
     boundaries     = list(cuts) + [len(frame_dirs)]
     segments_meta  = []
 
     for seg_idx, (start, end) in enumerate(zip(boundaries[:-1], boundaries[1:])):
-        seg_start = max(0, start - overlap) if seg_idx > 0 else 0
+        if seg_idx == 0:
+            seg_start = max(start, source_warmup_skip)
+        else:
+            seg_start = max(0, start - overlap)
 
         seg_dir    = session_dir / f"seg_{seg_idx:03d}" / f"exp_{ts}"
         frames_dir = seg_dir / "frames"
@@ -153,21 +157,28 @@ def build_segments(frame_dirs: list, cuts: list, overlap: int,
             if src_file.exists():
                 shutil.copy2(src_file, seg_dir / fname)
 
+        # Warmup is consumed at seg_000's start; downstream must not re-skip
+        if (seg_dir / "config.txt").exists():
+            update_config(seg_dir, {"warmup_skip_frames": "0"})
+
         n_overlap = (start - seg_start) if seg_idx > 0 else 0
         print(f"  seg_{seg_idx:03d}: source frames {seg_start}–{end - 1}  "
               f"({end - seg_start} frames, {n_overlap} overlap)")
 
         segments_meta.append({
-            "seg_idx":      seg_idx,
-            "seg_dir":      str((seg_dir).relative_to(session_dir)),
-            "source_start": seg_start,
-            "source_end":   end - 1,
-            "frame_count":  end - seg_start,
+            "segment_index": seg_idx,
+            "segment_dir":   f"seg_{seg_idx:03d}",
+            "exp_dir":       str(seg_dir.resolve()),
+            "frame_count":   end - seg_start,
+            "source_start":  seg_start,
+            "source_end":    end - 1,
         })
 
     manifest = {
         "source_exp_dir": str(source_exp_dir.resolve()),
         "created":        datetime.now().isoformat(),
+        "segment_count":  len(segments_meta),
+        "overlap_frames": overlap,
         "segments":       segments_meta,
     }
     with open(session_dir / "segments.json", "w") as f:
@@ -201,6 +212,12 @@ def main():
         sys.exit(1)
     print(f"Found {len(frame_dirs)} frames in {exp_dir}")
 
+    # Read warmup skip once from the source config; consumed at seg_000 start
+    try:
+        source_warmup_skip = int(load_config(exp_dir).get("warmup_skip_frames", "0") or "0")
+    except Exception:
+        source_warmup_skip = 0
+
     # Always generate preview
     preview_path = exp_dir / "_preview.jpg"
     generate_preview(frame_dirs, preview_path)
@@ -227,7 +244,11 @@ def main():
         session_dir = exp_dir.parent.parent / "sessions" / f"session_{ts}"
     session_dir.mkdir(parents=True, exist_ok=True)
 
-    build_segments(frame_dirs, cuts, args.overlap_frames, exp_dir, session_dir)
+    if source_warmup_skip > 0:
+        print(f"[segment] Dropping first {source_warmup_skip} warmup frame(s) at seg_000 start")
+
+    build_segments(frame_dirs, cuts, args.overlap_frames, exp_dir, session_dir,
+                   source_warmup_skip=source_warmup_skip)
 
     print(f"\nNext — run MASt3R on each segment:")
     for seg in sorted(session_dir.glob("seg_*/exp_*")):

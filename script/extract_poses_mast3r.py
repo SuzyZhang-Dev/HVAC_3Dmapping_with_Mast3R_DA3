@@ -32,6 +32,15 @@ MAST3R_ROOT = os.environ.get(
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp_dir", required=True)
+    parser.add_argument("--loop_closure", action="store_true",
+                        help="Inject loop-closure pairs between head/tail frames "
+                             "(use when capture path returns to start orientation).")
+    parser.add_argument("--loop_window", type=int, default=3,
+                        help="Number of head and tail frames to cross-pair when "
+                             "--loop_closure is set (default: 3).")
+    parser.add_argument("--loop_pairs", type=str, default=None,
+                        help="Explicit loop-closure pairs, comma-separated 'a-b' "
+                             "frame indices (overrides --loop_window).")
     args = parser.parse_args()
 
     cfg   = load_config(args.exp_dir)
@@ -128,6 +137,39 @@ def main():
             pairs = pairs + extra
             print(f"[uturn] Added {len(extra)} extra loop-closure pairs")
 
+    # ── Manual loop closure (path returns to start) ──────────────────────────
+    if args.loop_closure:
+        existing = {(id(a), id(b)) for a, b in pairs}
+        loop_extra = []
+
+        if args.loop_pairs:
+            requested = []
+            for tok in args.loop_pairs.split(","):
+                a, b = tok.strip().split("-")
+                requested.append((int(a), int(b)))
+        else:
+            W = max(1, args.loop_window)
+            if 2 * W > len(imgs):
+                print(f"[loop] WARN loop_window={W} too large for {len(imgs)} "
+                      f"frames; clamping.")
+                W = len(imgs) // 2
+            heads = range(W)
+            tails = range(len(imgs) - W, len(imgs))
+            requested = [(h, t) for h in heads for t in tails]
+
+        for a, b in requested:
+            if not (0 <= a < len(imgs) and 0 <= b < len(imgs)) or a == b:
+                print(f"[loop] WARN skipping invalid pair ({a}, {b})")
+                continue
+            if (id(imgs[a]), id(imgs[b])) not in existing:
+                loop_extra.append((imgs[a], imgs[b]))
+                loop_extra.append((imgs[b], imgs[a]))
+                existing.add((id(imgs[a]), id(imgs[b])))
+                existing.add((id(imgs[b]), id(imgs[a])))
+
+        pairs = pairs + loop_extra
+        mode = "manual" if args.loop_pairs else f"auto W={args.loop_window}"
+        print(f"[loop] Added {len(loop_extra)} loop-closure pairs ({mode})")
 
     print(f"Total pairs: {len(pairs)}")
 

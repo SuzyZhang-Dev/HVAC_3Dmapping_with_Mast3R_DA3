@@ -268,6 +268,23 @@ def main():
         if r < 0.5:
             print(f"[WARN] Low correlation r={r:.3f} — result quality may be low")
 
+        # Convert MASt3R poses → metric: divide translations by stereo_scale.
+        # Output dense cloud is then in metres, and adjacent segments share a
+        # common metric scale, so stitch_multiway only needs rigid alignment.
+        poses_metric = poses.copy()
+        poses_metric[:, :3, 3] /= stereo_scale
+        np.save(str(mast3r_dir / "poses_metric.npy"), poses_metric)
+        metric_info = {
+            "mast3r_to_metric": float(1.0 / stereo_scale),
+            "stereo_scale":     float(stereo_scale),
+            "use_aligned":      bool(args.use_aligned),
+            "n_correspondences": int(len(all_d)),
+        }
+        (mast3r_dir / "metric_scale.json").write_text(
+            json.dumps(metric_info, indent=2))
+        print(f"Saved poses_metric.npy  (mast3r→metric factor={1/stereo_scale:.4f})")
+        poses = poses_metric   # downstream back-projection uses metric poses
+
     # ── Back-projection ──────────────────────────────────────────────────────
     all_points, all_colors = [], []
     input_source = cfg_str(cfg, "input_source")
@@ -309,8 +326,7 @@ def main():
         if depth_source == "stereo":
             depth     = depth / 1000.0
             raw_valid = raw_valid & (depth < max_stereo_depth)
-        if stereo_scale is not None:
-            depth = stereo_scale * depth + stereo_shift
+        # Note: depth stays in metric units; poses were rescaled above instead.
 
         H, W  = depth.shape
         pose  = poses[i]
