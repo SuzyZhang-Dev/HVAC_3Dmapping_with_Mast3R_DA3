@@ -248,6 +248,38 @@
       font-weight: 600;
     }
 
+    /* Motion / static-block indicator badges */
+    .badge-motion-moving {
+      background: #fef3c7;
+      color: var(--yellow);
+    }
+
+    .badge-motion-stabilizing {
+      background: #fef9c3;
+      color: #a16207;
+    }
+
+    .badge-motion-capturing {
+      background: #dbeafe;
+      color: var(--blue);
+      animation: pulseRunning 1.4s ease-in-out infinite;
+    }
+
+    .badge-motion-static_ok {
+      background: #dcfce7;
+      color: var(--green);
+    }
+
+    .stabilize-bar {
+      background: #a16207 !important;
+    }
+
+    .motion-hint {
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
+
     .stat-text {
       font-size: 0.85rem;
       color: var(--muted);
@@ -384,6 +416,17 @@
     <div class="stat-text" id="diskText">-- GB free of -- GB</div>
   </div>
 
+  <!-- Motion / Static Blocks -->
+  <div class="panel">
+    <h2>Motion &amp; Static Blocks</h2>
+    <span class="badge badge-motion-moving" id="motionBadge">MOVING</span>
+    <div class="progress-wrap" id="stabilizeWrap" style="display:none;">
+      <div class="progress-bar stabilize-bar" id="stabilizeBar" style="width:0%">0%</div>
+    </div>
+    <div class="motion-hint" id="motionHint">Walk slowly. Pause for ~3 s to capture a static block.</div>
+    <div class="stat-text" id="staticBlockCount" style="margin-top:4px;">Static blocks captured: 0</div>
+  </div>
+
   <!-- Preview -->
   <div class="panel">
     <h2>Preview</h2>
@@ -515,13 +558,64 @@
         document.getElementById(id).disabled = running;
       });
 
+      // Motion / static-block panel
+      updateMotionPanel(s);
+
       // Auto-refresh preview while actively capturing
       if (running && !paused && s.countdown_remaining === 0) {
         autoPreview();
       }
+
+      // Tiered polling: 300 ms while capturing so the static-block UI is
+      // responsive; 2 s when idle to stay light on the Jetson.
+      reschedulePolling(running ? 300 : 2000);
     }
 
-    setInterval(pollStatus, 2000);
+    // ── Motion panel ───────────────────────────────────────────────────────────────
+    const MOTION_HINTS = {
+      MOVING:      'Walk slowly. Pause for ~3 s to capture a static block.',
+      STABILIZING: 'Hold still — confirming static…',
+      CAPTURING:   'Capturing static frames. Keep holding still.',
+      STATIC_OK:   'Static block captured. You may continue walking.',
+    };
+
+    function updateMotionPanel(s) {
+      const motion = s.motion_state || 'MOVING';
+      const badge  = document.getElementById('motionBadge');
+      badge.textContent = motion;
+      badge.className   = 'badge badge-motion-' + motion.toLowerCase();
+
+      const wrap = document.getElementById('stabilizeWrap');
+      const bar  = document.getElementById('stabilizeBar');
+      if (motion === 'STABILIZING') {
+        const pct = Math.round((s.stabilize_progress || 0) * 100);
+        wrap.style.display = 'block';
+        bar.style.width    = pct + '%';
+        bar.textContent    = pct + '%';
+      } else {
+        wrap.style.display = 'none';
+      }
+
+      document.getElementById('motionHint').textContent =
+        MOTION_HINTS[motion] || '';
+
+      const n = s.static_blocks_captured || 0;
+      document.getElementById('staticBlockCount').textContent =
+        'Static blocks captured: ' + n;
+    }
+
+    // ── Polling scheduler ──────────────────────────────────────────────────────────
+    let pollHandle  = null;
+    let pollIntMs   = 0;
+
+    function reschedulePolling(intervalMs) {
+      if (pollHandle && pollIntMs === intervalMs) return;
+      if (pollHandle) clearInterval(pollHandle);
+      pollIntMs  = intervalMs;
+      pollHandle = setInterval(pollStatus, intervalMs);
+    }
+
+    reschedulePolling(2000);
     pollStatus();
 
     // ── Preview ────────────────────────────────────────────────────────────────────

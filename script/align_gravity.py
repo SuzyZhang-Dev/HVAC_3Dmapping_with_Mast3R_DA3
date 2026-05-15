@@ -30,13 +30,21 @@ from exp_config import get_paths, list_frame_dirs
 
 # ── IMU → Camera rotation ────────────────────────────────────────────────────
 # Camera convention: X right, Y down, Z forward.(left handed)
-# For OAK-D Lite BMI270, the IMU axes are not officially published, so we
-# default to identity and let the user override if the computed gravity
-# direction looks wrong (e.g. |g_world_Y| should dominate when camera held
-# normally, i.e. gravity points along camera +Y).
 #
-# Override with --imu_to_cam "r11,r12,r13,r21,r22,r23,r31,r32,r33".
-DEFAULT_R_IMU_TO_CAM = np.eye(3)
+# Resolution order for R_imu_to_cam:
+#   1. --board_config <path>        explicit board JSON
+#   2. --imu_to_cam "9 numbers"     explicit 3x3 matrix
+#   3. DEFAULT_BOARD_CONFIG_PATH    auto-loaded if it exists (OAK-D Lite default)
+#   4. identity                      fallback if no source available
+#
+# Step 3 was added so the OAK-D Lite case "just works" without having to
+# remember --board_config on every run. Set DEFAULT_BOARD_CONFIG_PATH to a
+# different file if you swap to other hardware.
+DEFAULT_R_IMU_TO_CAM     = np.eye(3)
+DEFAULT_BOARD_CONFIG_PATH = (
+    Path(__file__).resolve().parent / "jetson" / "OAK-D-LITE.json"
+)
+DEFAULT_IMU_SENSOR_KEY   = "BMI"
 
 
 def euler_rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
@@ -176,7 +184,10 @@ def main():
     paths = get_paths(args.exp_dir)
     mast3r_dir = paths["mast3r_dir"]
 
-    # IMU → camera rotation
+    # IMU → camera rotation. See DEFAULT_BOARD_CONFIG_PATH at top of file
+    # for resolution order. Auto-loading from the project's checked-in
+    # OAK-D Lite board JSON means new captures get correct IMU extrinsics
+    # without remembering --board_config every time.
     if args.board_config:
         R_imu_to_cam, to_cam = load_imu_to_cam_from_board(
             args.board_config, args.imu_sensor)
@@ -189,9 +200,17 @@ def main():
             sys.exit(1)
         R_imu_to_cam = np.array(vals).reshape(3, 3)
         print(f"IMU→Cam: user-supplied\n{R_imu_to_cam}")
+    elif DEFAULT_BOARD_CONFIG_PATH.exists():
+        R_imu_to_cam, to_cam = load_imu_to_cam_from_board(
+            DEFAULT_BOARD_CONFIG_PATH, args.imu_sensor or DEFAULT_IMU_SENSOR_KEY)
+        print(f"IMU→Cam: auto-loaded from "
+              f"{DEFAULT_BOARD_CONFIG_PATH}  "
+              f"({args.imu_sensor or DEFAULT_IMU_SENSOR_KEY} → {to_cam})\n"
+              f"{R_imu_to_cam}")
     else:
         R_imu_to_cam = DEFAULT_R_IMU_TO_CAM
-        print("IMU→Cam: identity (default)")
+        print(f"IMU→Cam: identity (default — "
+              f"{DEFAULT_BOARD_CONFIG_PATH} not found)")
 
     # Poses
     poses_path = mast3r_dir / "poses.npy"

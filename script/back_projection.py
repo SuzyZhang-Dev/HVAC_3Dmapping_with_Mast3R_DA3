@@ -88,7 +88,13 @@ def main():
     parser.add_argument("--exp_dir",   required=True)
     parser.add_argument("--no_viewer", action="store_true")
     parser.add_argument("--per_frame", action="store_true",
-                        help="Save per-frame point clouds to final_output/slices/")
+                        help="Save per-frame point clouds to "
+                             "final_output/slices/frame_NNNNNN.ply. Required "
+                             "for stitch_multiway.py's local-overlap ICP "
+                             "refinement (plan F) on adjacent segment pairs. "
+                             "Adds ~50-300 MB per segment depending on cloud "
+                             "density; without it stitch falls back to "
+                             "pose-init only.")
     parser.add_argument("--skip_frames", type=str, default=None,
                         help="Comma-separated frame indices to skip (e.g. 0,24,25)")
     parser.add_argument("--max_depth", type=float, default=6.0,

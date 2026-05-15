@@ -72,6 +72,13 @@ class CaptureState:
     completed_frames:     int   = 0   # persists after stop
     exp_dir:              Optional[str] = None
     _monitor_task:        Optional[asyncio.Task] = None
+    # Static-block motion state — driven by `[motion] state=...` lines emitted
+    # by the capture subprocess. Surfaced via /capture/status so the UI can
+    # show a stabilization progress bar and a "static blocks captured" count.
+    motion_state:          str   = "MOVING"
+    stabilize_progress:    float = 0.0     # 0..1, only meaningful when STABILIZING
+    static_blocks_captured: int  = 0
+    current_block_id:      Optional[int] = None
 
 
 state = CaptureState()
@@ -110,8 +117,51 @@ def _disk_usage() -> dict:
     }
 
 
+def _parse_motion_line(payload: str):
+    """Update state.* fields from a `[motion] state=... k=v k=v` payload.
+
+    Tolerates unknown keys and unparseable values; never raises.
+    """
+    fields = {}
+    for tok in payload.split():
+        if "=" not in tok:
+            continue
+        k, v = tok.split("=", 1)
+        fields[k] = v
+
+    new_state = fields.get("state")
+    if new_state:
+        state.motion_state = new_state
+        if new_state == "MOVING":
+            # Reset progress so the UI bar collapses immediately.
+            state.stabilize_progress = 0.0
+            state.current_block_id   = None
+        elif new_state == "STABILIZING":
+            # Initial entry has no progress field; subsequent ticks do.
+            if "progress" not in fields:
+                state.stabilize_progress = 0.0
+        elif new_state in ("CAPTURING", "STATIC_OK"):
+            state.stabilize_progress = 1.0
+
+    if "progress" in fields:
+        try:
+            state.stabilize_progress = max(0.0, min(1.0, float(fields["progress"])))
+        except ValueError:
+            pass
+    if "block_id" in fields:
+        try:
+            state.current_block_id = int(fields["block_id"])
+        except ValueError:
+            pass
+    if "blocks_captured" in fields:
+        try:
+            state.static_blocks_captured = int(fields["blocks_captured"])
+        except ValueError:
+            pass
+
+
 async def _monitor_process():
-    """Watch subprocess stdout; update state.exp_dir and completed_frames."""
+    """Watch subprocess stdout; update state.exp_dir, completed_frames, motion."""
     proc = state.process
     if proc is None or proc.stdout is None:
         return
@@ -128,6 +178,9 @@ async def _monitor_process():
 
             if "saved frame_" in decoded:
                 state.completed_frames = _count_saved_frames()
+
+            if decoded.startswith("[motion] "):
+                _parse_motion_line(decoded[len("[motion] "):])
 
     except asyncio.CancelledError:
         pass
@@ -172,20 +225,25 @@ async def capture_start(
         stderr=asyncio.subprocess.STDOUT,
     )
 
-    state.process             = proc
-    state.is_running          = True
-    state.is_paused           = False
-    state.save_fps            = save_fps
-    state.max_frames          = max_frames
-    state.delay               = delay
-    state.fps                 = fps
-    state.gyro_threshold      = gyro_threshold
-    state.uturn_threshold     = uturn_threshold
-    state.start_time          = time.time()
-    state.countdown_remaining = delay
-    state.completed_frames    = 0
-    state.exp_dir             = None
-    state._monitor_task       = asyncio.create_task(_monitor_process())
+    state.process              = proc
+    state.is_running           = True
+    state.is_paused            = False
+    state.save_fps             = save_fps
+    state.max_frames           = max_frames
+    state.delay                = delay
+    state.fps                  = fps
+    state.gyro_threshold       = gyro_threshold
+    state.uturn_threshold      = uturn_threshold
+    state.start_time           = time.time()
+    state.countdown_remaining  = delay
+    state.completed_frames     = 0
+    state.exp_dir              = None
+    # Reset static-block tracking for the new session.
+    state.motion_state          = "MOVING"
+    state.stabilize_progress    = 0.0
+    state.static_blocks_captured = 0
+    state.current_block_id      = None
+    state._monitor_task        = asyncio.create_task(_monitor_process())
 
     return {"status": "started", "pid": proc.pid}
 
@@ -274,12 +332,16 @@ async def capture_status(_user: str = Depends(verify)):
         status_label = "RUNNING"
 
     return {
-        "is_running":          state.is_running,
-        "is_paused":           state.is_paused,
-        "status":              status_label,
-        "completed_frames":    state.completed_frames,
-        "total_frames":        state.max_frames,
-        "countdown_remaining": countdown_remaining,
+        "is_running":             state.is_running,
+        "is_paused":              state.is_paused,
+        "status":                 status_label,
+        "completed_frames":       state.completed_frames,
+        "total_frames":           state.max_frames,
+        "countdown_remaining":    countdown_remaining,
+        "motion_state":           state.motion_state,
+        "stabilize_progress":     state.stabilize_progress,
+        "static_blocks_captured": state.static_blocks_captured,
+        "current_block_id":       state.current_block_id,
         **_disk_usage(),
     }
 

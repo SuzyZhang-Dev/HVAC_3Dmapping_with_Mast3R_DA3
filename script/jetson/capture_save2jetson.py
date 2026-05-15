@@ -60,6 +60,27 @@ UTURN_WINDOW_S          = 5.0    # sliding-window length for U-turn detection
 RGB_SIZE                = (1920, 1080)   # CAM_A output
 MONO_SIZE               = (640,  480)    # CAM_B / CAM_C native (OV7251)
 
+# ── Static-block detection ─────────────────────────────────────────────────────
+# Operator-driven static checkpoints: once the IMU is observed to be still for
+# STABILIZE_WINDOW_S seconds, the capture briefly switches to a higher save
+# rate and tags those frames with `static_block_id` so downstream gravity
+# alignment can prefer them. State machine:
+#   MOVING --(static)-->  STABILIZING --(2s elapsed)--> CAPTURING
+#                ^                                          |
+#                |                                  (1.5s elapsed)
+#                +-----<-- STATIC_OK <-----(motion resumed)-+
+STATIC_GYRO_THRESHOLD_DPS  = 2.0    # per-axis gyro magnitude below this = static candidate
+STATIC_ACCEL_STD_THRESHOLD = 0.10   # accel-norm std (m/s²) over ACCEL_STD_WINDOW_S
+ACCEL_STD_WINDOW_S         = 0.25   # rolling window length for accel-norm std
+STABILIZE_WINDOW_S         = 2.0    # observation length required before CAPTURING
+STATIC_BLOCK_DURATION_S    = 1.5    # how long the high-rate capture lasts
+STATIC_BLOCK_SAVE_FPS      = 10.0   # save FPS during the static block (overrides --save_fps)
+MOTION_EMIT_MIN_INTERVAL_S = 0.20   # rate-limit STABILIZING progress emissions to stdout
+# Small tolerance applied to the CAPTURING → STATIC_OK boundary so that a
+# motion sample arriving on the exact final tick — or floating-point drift in
+# the IMU device timestamp — doesn't abort an effectively-complete block.
+BLOCK_COMPLETE_TOLERANCE_S = 0.010
+
 # ── Graceful shutdown ──────────────────────────────────────────────────────────
 _stop_event = threading.Event()
 
@@ -176,8 +197,199 @@ class ImuState:
             return max(abs(s["x"]), abs(s["y"]), abs(s["z"]))
 
 
+# ── Motion classification state ───────────────────────────────────────────────
+class MotionState:
+    """
+    Drives the static-block lifecycle from raw IMU samples.
+
+    Single update() entry point called by the IMU reader on every packet.
+    Emits one-line `[motion] state=... key=value ...` records to stdout when
+    state changes or when STABILIZING progress crosses an emit-rate boundary,
+    so the FastAPI parent process can surface motion status to the UI.
+    """
+
+    MOVING      = "MOVING"
+    STABILIZING = "STABILIZING"
+    CAPTURING   = "CAPTURING"
+    STATIC_OK   = "STATIC_OK"
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.state              = self.MOVING
+        self.stabilize_start_ts = None     # ts_s when STABILIZING began
+        self.capture_start_ts   = None     # ts_s when CAPTURING began
+        self.current_block_id   = None     # int while in CAPTURING; else None
+        self.blocks_captured    = 0
+        self._next_block_id     = 0
+        # Rolling buffer of recent accel norms for std computation.
+        self._accel_norm_window: collections.deque = collections.deque()  # (ts_s, norm)
+        # Rate-limit STABILIZING progress emissions. Tracks the IMU device
+        # timestamp (ts_s) of the last emit, not wall-clock, so it stays
+        # consistent with the values driving the state machine.
+        self._last_emit_ts      = 0.0
+
+        # Per-block frame-index records, populated as frames are saved during
+        # CAPTURING. Aborted blocks (CAPTURING → MOVING) are discarded; only
+        # blocks that reach STATIC_OK are committed to `completed_blocks`.
+        self.completed_blocks: list[dict] = []
+        self._current_block_record: dict | None = None
+
+        # Emit an initial state so the UI starts in a known state.
+        self._emit_locked(0.0, self.MOVING)
+
+    def update(self, ts_s: float, gyro_rad_s: tuple, accel_m_s2: tuple):
+        """Called once per IMU packet from the reader thread.
+
+        ts_s         : device timestamp in seconds
+        gyro_rad_s   : (gx, gy, gz) in rad/s
+        accel_m_s2   : (ax, ay, az) in m/s²
+        """
+        gyro_max_dps = math.degrees(max(abs(g) for g in gyro_rad_s))
+        accel_norm   = math.sqrt(sum(a * a for a in accel_m_s2))
+
+        with self.lock:
+            # Maintain the rolling accel-norm window.
+            self._accel_norm_window.append((ts_s, accel_norm))
+            cutoff = ts_s - ACCEL_STD_WINDOW_S
+            while self._accel_norm_window and self._accel_norm_window[0][0] < cutoff:
+                self._accel_norm_window.popleft()
+
+            # Compute accel-norm std once we have enough samples in the window.
+            if len(self._accel_norm_window) >= 10:
+                norms = [n for _, n in self._accel_norm_window]
+                mean  = sum(norms) / len(norms)
+                var   = sum((n - mean) ** 2 for n in norms) / len(norms)
+                accel_std = math.sqrt(var)
+            else:
+                accel_std = float("inf")
+
+            is_static = (gyro_max_dps < STATIC_GYRO_THRESHOLD_DPS
+                         and accel_std < STATIC_ACCEL_STD_THRESHOLD)
+
+            if self.state == self.MOVING:
+                if is_static:
+                    self.state = self.STABILIZING
+                    self.stabilize_start_ts = ts_s
+                    self._emit_locked(ts_s, self.STABILIZING, progress=0.0)
+
+            elif self.state == self.STABILIZING:
+                if not is_static:
+                    self.state = self.MOVING
+                    self.stabilize_start_ts = None
+                    self._emit_locked(ts_s, self.MOVING)
+                else:
+                    elapsed = ts_s - self.stabilize_start_ts
+                    if elapsed >= STABILIZE_WINDOW_S:
+                        self.current_block_id = self._next_block_id
+                        self._next_block_id += 1
+                        self.state = self.CAPTURING
+                        self.capture_start_ts = ts_s
+                        self._emit_locked(ts_s, self.CAPTURING,
+                                          block_id=self.current_block_id)
+                    elif (ts_s - self._last_emit_ts) >= MOTION_EMIT_MIN_INTERVAL_S:
+                        # Progress tick for the UI progress bar.
+                        self._emit_locked(ts_s, self.STABILIZING,
+                                          progress=elapsed / STABILIZE_WINDOW_S)
+
+            elif self.state == self.CAPTURING:
+                elapsed = ts_s - self.capture_start_ts
+                if elapsed >= STATIC_BLOCK_DURATION_S - BLOCK_COMPLETE_TOLERANCE_S:
+                    # Block completed — commit regardless of the current
+                    # sample's is_static. A motion sample arriving on the
+                    # very last tick must not abort an effectively-complete
+                    # block (off-by-one on the boundary).
+                    self.blocks_captured += 1
+                    self.state = self.STATIC_OK
+                    # Commit the block record only if at least one frame
+                    # was actually saved during CAPTURING. A 0-frame block
+                    # would mean save_fps was so low the window passed
+                    # without producing a save — log nothing.
+                    if self._current_block_record is not None:
+                        self.completed_blocks.append(self._current_block_record)
+                        self._current_block_record = None
+                    self._emit_locked(ts_s, self.STATIC_OK,
+                                      block_id=self.current_block_id,
+                                      blocks_captured=self.blocks_captured)
+                elif not is_static:
+                    # Operator moved before the block finished; abort it.
+                    # The block_id stays consumed (we don't recycle ids) and
+                    # the partial frame record is discarded.
+                    self.state = self.MOVING
+                    self.capture_start_ts = None
+                    aborted_id = self.current_block_id
+                    self.current_block_id = None
+                    self._current_block_record = None
+                    self._emit_locked(ts_s, self.MOVING,
+                                      aborted_block_id=aborted_id)
+
+            elif self.state == self.STATIC_OK:
+                if not is_static:
+                    self.state = self.MOVING
+                    self.capture_start_ts = None
+                    self.current_block_id = None
+                    self._emit_locked(ts_s, self.MOVING)
+
+    def is_capturing(self) -> bool:
+        """True while in the high-rate static-block capture window."""
+        with self.lock:
+            return self.state == self.CAPTURING
+
+    def snapshot_for_frame(self) -> tuple:
+        """Returns (state, current_block_id) for tagging an outgoing frame."""
+        with self.lock:
+            return self.state, self.current_block_id
+
+    def record_saved_frame(self, frame_idx: int):
+        """Notify the state machine that frame `frame_idx` was just saved.
+
+        Called by the main capture loop right before `saved_count += 1`.
+        Only frames written while state==CAPTURING extend the active block
+        record; frames in other states are ignored here (their tagging lives
+        in per-frame imu.json).
+        """
+        with self.lock:
+            if self.state != self.CAPTURING:
+                return
+            if self._current_block_record is None:
+                self._current_block_record = {
+                    "id":          self.current_block_id,
+                    "first_frame": frame_idx,
+                    "last_frame":  frame_idx,
+                    "n_frames":    1,
+                }
+            else:
+                self._current_block_record["last_frame"] = frame_idx
+                self._current_block_record["n_frames"]   = (
+                    frame_idx - self._current_block_record["first_frame"] + 1
+                )
+
+    def get_static_blocks_manifest(self) -> dict:
+        """Return the cumulative static-block manifest for end-of-session save."""
+        with self.lock:
+            return {
+                "n_static_blocks": len(self.completed_blocks),
+                "static_blocks":   [dict(b) for b in self.completed_blocks],
+            }
+
+    def _emit_locked(self, ts_s: float, new_state: str, **fields):
+        """Print a `[motion] ...` line to stdout. Caller must hold self.lock.
+
+        ts_s is the IMU device timestamp of the triggering sample (or 0.0 for
+        the synthetic init emit). We record it as `_last_emit_ts` so the
+        rate-limit check stays on the same clock the state machine uses.
+        """
+        self._last_emit_ts = ts_s
+        parts = [f"state={new_state}"]
+        for k, v in fields.items():
+            if isinstance(v, float):
+                parts.append(f"{k}={v:.3f}")
+            else:
+                parts.append(f"{k}={v}")
+        print(f"[motion] {' '.join(parts)}", flush=True)
+
+
 # ── IMU reader thread ──────────────────────────────────────────────────────────
-def imu_reader_thread(imu_queue, imu_state: ImuState):
+def imu_reader_thread(imu_queue, imu_state: ImuState, motion_state: MotionState):
     """Drains the non-blocking IMU queue; updates rolling buffer + integrator."""
     while not _stop_event.is_set():
         try:
@@ -219,8 +431,38 @@ def imu_reader_thread(imu_queue, imu_state: ImuState):
                     imu_state._last_gyro_ts_s = gyro_ts_s
                     imu_state.buffer.append(entry)
 
+                # Drive the static-block detector on the same packet. Kept
+                # outside imu_state.lock to avoid holding two locks at once.
+                motion_state.update(
+                    gyro_ts_s,
+                    (gyro.x, gyro.y, gyro.z),
+                    (accel.x, accel.y, accel.z),
+                )
+
         except Exception as e:
             print(f"[imu] WARNING: {e}", file=sys.stderr)
+
+
+# ── Static-block manifest writer ──────────────────────────────────────────────
+def write_static_blocks_manifest(exp_dir: Path, motion_state: MotionState):
+    """Write static_blocks.json to the experiment dir.
+
+    Idempotent — safe to call from both the normal-shutdown path and the
+    `finally` block guarding Ctrl+C. The downstream segment_oakd.py reads
+    this manifest to place cuts so adjacent segments fully share each static
+    block.
+    """
+    manifest = motion_state.get_static_blocks_manifest()
+    manifest["session_end"] = datetime.now().isoformat(timespec="seconds")
+    out_path = exp_dir / "static_blocks.json"
+    try:
+        with open(out_path, "w") as f:
+            json.dump(manifest, f, indent=2)
+        print(f"[capture] static_blocks.json saved  "
+              f"({manifest['n_static_blocks']} block(s))")
+    except Exception as e:
+        print(f"[capture] WARNING: could not write static_blocks.json: {e}",
+              file=sys.stderr)
 
 
 # ── Stereo intrinsics ─────────────────────────────────────────────────────────
@@ -360,10 +602,11 @@ def run(args):
     pipeline, q_sync, q_imu = build_pipeline(args.fps)
     pipeline.start()
 
-    imu_state = ImuState()
+    imu_state    = ImuState()
+    motion_state = MotionState()
     imu_thread = threading.Thread(
         target=imu_reader_thread,
-        args=(q_imu, imu_state),
+        args=(q_imu, imu_state, motion_state),
         daemon=True,
         name="imu-reader",
     )
@@ -415,13 +658,26 @@ def run(args):
             now = time.monotonic() - t_start
 
             # ── Adaptive save decision ────────────────────────────────────────
-            time_elapsed   = (now - last_saved_wall) >= max_gap_sec
+            # During a static-block CAPTURING window the effective save gap
+            # shrinks so we densely sample the still moment (e.g. 10 FPS for
+            # ~1.5s → ~15 static frames per block). Outside that window the
+            # configured save_fps applies.
+            in_static_capture = motion_state.is_capturing()
+            eff_gap_sec       = ((1.0 / STATIC_BLOCK_SAVE_FPS)
+                                 if in_static_capture else max_gap_sec)
+
+            time_elapsed   = (now - last_saved_wall) >= eff_gap_sec
             gyro_exceeded  = imu_state.max_accum_deg() >= gyro_thresh_deg
 
             if not time_elapsed and not gyro_exceeded:
                 continue
 
-            motion_trigger = "gyro" if gyro_exceeded else "time"
+            if in_static_capture:
+                motion_trigger = "static_block"
+            elif gyro_exceeded:
+                motion_trigger = "gyro"
+            else:
+                motion_trigger = "time"
             last_saved_wall = now
 
             # ── Timestamps (device clock, ms) ─────────────────────────────────
@@ -444,6 +700,10 @@ def run(args):
                       f"window_rot={max(abs(v) for v in uturn_window.values()):.1f} deg "
                       f"over {UTURN_WINDOW_S:.1f}s")
 
+            # Capture motion-state at the moment of save for frame-level tagging.
+            motion_label, static_block_id = motion_state.snapshot_for_frame()
+            is_static_block = (motion_label == MotionState.CAPTURING)
+
             null_vec = {"x": None, "y": None, "z": None}
             imu_payload = {
                 "frame_timestamp_ms":    round(rgb_ts, 3),
@@ -456,6 +716,9 @@ def run(args):
                 "motion_trigger":        motion_trigger,
                 "turn_event":            turn_event,
                 "uturn_event":           uturn_event,
+                "motion_state":          motion_label,
+                "static_block":          is_static_block,
+                "static_block_id":       static_block_id if is_static_block else None,
             }
 
             # ── Frame directory: frame_NNNNNN/ ────────────────────────────────
@@ -495,6 +758,11 @@ def run(args):
                 write_queue.qsize(),
             ])
 
+            # Tell the motion state machine which frame index this save used,
+            # so it can extend the active static-block record. Called BEFORE
+            # the counter increment so frame_idx matches the on-disk name.
+            motion_state.record_saved_frame(saved_count)
+
             saved_count += 1
             print(
                 f"[capture] saved frame_{saved_count-1:06d}  "
@@ -526,6 +794,9 @@ def run(args):
         print("[capture] Interrupted.")
 
     finally:
+        # Persist static-block manifest even if we exited via Ctrl+C, so the
+        # partial session is still segmentable by downstream tools.
+        write_static_blocks_manifest(exp_dir, motion_state)
         pipeline.stop()
 
 

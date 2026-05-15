@@ -141,6 +141,136 @@ def estimate_scale_from_correspondences(source, target, init_transform,
     return scale
 
 
+def _load_all_poses(exp_dir: Path):
+    """Load the full poses_metric.npy (or best fallback) for a segment.
+
+    Returns (N, 4, 4) c2w array, or None if no poses file is present. Same
+    file-priority as `_load_poses_for_indices` but returns every frame's pose
+    instead of a subset.
+    """
+    mast3r_dir = exp_dir / "mast3r_output"
+    for fname in ("poses_metric.npy", "poses_aligned.npy", "poses.npy"):
+        candidate = mast3r_dir / fname
+        if candidate.exists():
+            return np.load(str(candidate))
+    return None
+
+
+def _load_slice_cloud(slices_dir: Path, frame_indices) -> o3d.geometry.PointCloud:
+    """Concatenate per-frame slice plys for the given frame indices.
+
+    Missing slice files are silently skipped — back_projection.py writes
+    them only when --per_frame was set, so absence is expected for older
+    runs.
+    """
+    cloud = o3d.geometry.PointCloud()
+    for idx in sorted(int(i) for i in frame_indices):
+        p = slices_dir / f"frame_{idx:06d}.ply"
+        if p.exists():
+            cloud += o3d.io.read_point_cloud(str(p))
+    return cloud
+
+
+def local_overlap_icp_refine(source_exp_dir: Path, target_exp_dir: Path,
+                              source_poses: np.ndarray, target_poses: np.ndarray,
+                              T_init: np.ndarray,
+                              voxel_size: float,
+                              neighbor_radius: float = 1.0,
+                              max_rot_change_deg: float = 15.0,
+                              max_trans_change_m: float = 1.0):
+    """Refine T_init by ICP on the geometric-overlap region only.
+
+    T_init maps the source segment's coordinate frame INTO the target
+    segment's frame. After applying T_init to every source-camera position,
+    any source frame whose transformed camera is within `neighbor_radius`
+    metres of a target frame's camera is taken as observing the same
+    physical region; the per-frame slice clouds for those neighbour frames
+    are concatenated on each side and ICP refines T_init.
+
+    Returns (T_refined, stats_dict) on success, or (None, reason_str) on
+    any failure (missing slices, too few neighbours, ICP didn't converge,
+    refinement moved transform implausibly).
+    """
+    src_slices = source_exp_dir / "final_output" / "slices"
+    tgt_slices = target_exp_dir / "final_output" / "slices"
+    if not src_slices.exists() or not tgt_slices.exists():
+        return None, "no per-frame slices (run back_projection.py --per_frame)"
+
+    # Camera centres in each segment's own world frame.
+    c_src = source_poses[:, :3, 3]                          # (N_src, 3)
+    c_tgt = target_poses[:, :3, 3]                          # (N_tgt, 3)
+    # Apply T_init to bring source-frame camera centres into the target
+    # frame, then look for tgt cameras within neighbor_radius.
+    c_src_in_tgt = (T_init[:3, :3] @ c_src.T).T + T_init[:3, 3]
+
+    near_src: set = set()
+    near_tgt: set = set()
+    for i in range(len(c_tgt)):
+        d = np.linalg.norm(c_src_in_tgt - c_tgt[i], axis=1)
+        nb = np.where(d < neighbor_radius)[0]
+        if nb.size > 0:
+            near_tgt.add(i)
+            near_src.update(int(x) for x in nb)
+
+    if len(near_src) < 3 or len(near_tgt) < 3:
+        return None, (f"too few neighbour frames "
+                      f"(src={len(near_src)}, tgt={len(near_tgt)}); "
+                      f"is pose-init reasonable?")
+
+    cloud_src = _load_slice_cloud(src_slices, near_src)
+    cloud_tgt = _load_slice_cloud(tgt_slices, near_tgt)
+
+    if len(cloud_src.points) < 1000 or len(cloud_tgt.points) < 1000:
+        return None, (f"slice clouds too sparse "
+                      f"(src={len(cloud_src.points)}, tgt={len(cloud_tgt.points)})")
+
+    # Downsample + normals for point-to-plane ICP.
+    cloud_src = cloud_src.voxel_down_sample(voxel_size)
+    cloud_tgt = cloud_tgt.voxel_down_sample(voxel_size)
+    cloud_tgt.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(
+        radius=voxel_size * 2.0, max_nn=30))
+
+    result = o3d.pipelines.registration.registration_icp(
+        cloud_src, cloud_tgt,
+        max_correspondence_distance=voxel_size * 3.0,
+        init=T_init,
+        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPlane(),
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=50),
+    )
+
+    if result.fitness < 0.30:
+        return None, f"local-ICP fitness too low ({result.fitness:.3f})"
+
+    T_refined = np.asarray(result.transformation)
+
+    # Sanity: refinement should be small. A large jump usually means ICP
+    # snapped to the wrong wall in a repetitive corridor; reject it.
+    delta_T   = np.linalg.inv(T_init) @ T_refined
+    cos_theta = (np.trace(delta_T[:3, :3]) - 1.0) / 2.0
+    delta_R_deg = float(np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0))))
+    delta_t_m   = float(np.linalg.norm(delta_T[:3, 3]))
+
+    if delta_R_deg > max_rot_change_deg:
+        return None, (f"rotation jump too large "
+                      f"({delta_R_deg:.1f}° > {max_rot_change_deg}°); "
+                      f"ICP may have snapped to wrong wall")
+    if delta_t_m > max_trans_change_m:
+        return None, (f"translation jump too large "
+                      f"({delta_t_m:.2f}m > {max_trans_change_m}m)")
+
+    stats = {
+        "fitness":         float(result.fitness),
+        "rmse":            float(result.inlier_rmse),
+        "n_neighbour_src": len(near_src),
+        "n_neighbour_tgt": len(near_tgt),
+        "n_pts_src":       len(cloud_src.points),
+        "n_pts_tgt":       len(cloud_tgt.points),
+        "delta_R_deg":     delta_R_deg,
+        "delta_t_m":       delta_t_m,
+    }
+    return T_refined, stats
+
+
 def _load_poses_for_indices(exp_dir: Path, indices: list):
     """Load camera poses for given frame indices. Returns array or None.
 
@@ -370,7 +500,13 @@ def pairwise_registration(source_down, target_down,
                           source_full, target_full,
                           voxel_size: float,
                           fitness_threshold: float,
-                          pose_init: np.ndarray | None = None):
+                          pose_init: np.ndarray | None = None,
+                          source_exp_dir: Path | None = None,
+                          target_exp_dir: Path | None = None,
+                          source_poses_full: np.ndarray | None = None,
+                          target_poses_full: np.ndarray | None = None,
+                          local_icp_neighbor_radius: float = 1.0,
+                          enable_local_icp: bool = True):
     """
     Multi-strategy registration for pipe-like geometry.
 
@@ -409,17 +545,41 @@ def pairwise_registration(source_down, target_down,
               f"R_spread={R_spread_deg:.2f}°  non_yaw_discarded={non_yaw_deg:.2f}°  "
               f"Umeyama_diag={diag_scale:.3f}")
 
-        # No ICP refinement on adjacent edges. ICP on full hallway clouds
-        # readily matches the wrong walls (corridors look similar everywhere)
-        # and reintroduces the non-yaw rotation we just stripped out, undoing
-        # the gravity-alignment constraint. The pose-based init is physically
-        # grounded by IMU + MASt3R, so we trust it directly. Residual error
-        # at the join is corrected by pose-graph optimization with the loop
-        # closure edge.
-        best_T = T_rigid
+        # Plan F: refine pose-init by ICP on the geometric-overlap region
+        # only. ICP on full hallway clouds is unreliable (snaps to wrong
+        # walls), but on the small region where both segments observed the
+        # same physical space — discovered automatically by camera-position
+        # proximity after applying T_rigid — ICP gives a yaw-accurate
+        # refinement. Falls back silently to pose-init if per-frame slices
+        # don't exist or the refinement looks implausible.
+        best_T   = T_rigid
+        label    = "pose_based"
+        if (enable_local_icp
+            and source_exp_dir is not None and target_exp_dir is not None
+            and source_poses_full is not None and target_poses_full is not None):
+            refined, refine_info = local_overlap_icp_refine(
+                source_exp_dir, target_exp_dir,
+                source_poses_full, target_poses_full,
+                T_rigid, voxel_size,
+                neighbor_radius=local_icp_neighbor_radius,
+            )
+            if refined is not None:
+                best_T = refined
+                label  = "pose_based+local_icp"
+                print(f"      local-ICP refined: "
+                      f"fitness={refine_info['fitness']:.3f}  "
+                      f"dR={refine_info['delta_R_deg']:.2f}°  "
+                      f"dt={refine_info['delta_t_m']*100:.1f}cm  "
+                      f"neighbours=src:{refine_info['n_neighbour_src']}/"
+                      f"tgt:{refine_info['n_neighbour_tgt']}")
+            else:
+                print(f"      local-ICP skipped: {refine_info}")
+        elif enable_local_icp:
+            print(f"      local-ICP unavailable: caller did not pass exp_dirs/poses")
+
         info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
             source_down, target_down, dist_fine, best_T)
-        print(f"      Winner: [pose_based]  scale=1.000")
+        print(f"      Winner: [{label}]  scale=1.000")
         return best_T, info, 1.0, True
 
     # ── Slow path: geometric competition (no pose data, e.g. loop closures) ──
@@ -561,13 +721,25 @@ def main():
                              "(MASt3R startup is unreliable). Tail is shifted by the "
                              "same amount so pairs still refer to the same physical "
                              "frames. Requires (overlap - N) >= 3. Default: 0.")
+    parser.add_argument("--no_local_icp", action="store_true",
+                        help="Disable plan-F local-overlap ICP refinement on "
+                             "adjacent pairs. Default is to refine when "
+                             "per-frame slices exist (back_projection.py was "
+                             "run with --per_frame).")
+    parser.add_argument("--local_icp_radius", type=float, default=1.0,
+                        help="Neighbour radius (m) for local-ICP region "
+                             "discovery: source frames whose camera position "
+                             "(after pose-init) is within this distance of a "
+                             "target camera are taken as observing the same "
+                             "physical region. Default 1.0 m.")
     parser.add_argument("--no_viewer", action="store_true")
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
 
     # ── Resolve segment list ──
     exp_dirs = []
-    session_overlap = None  # number of physically-shared frames between adjacent segs
+    session_overlap = None  # legacy: single int (max overlap across all cuts)
+    session_overlap_per_seg = None  # plan E: per-segment head overlap (list)
 
     if args.session_dir:
         session_dir = Path(args.session_dir)
@@ -578,7 +750,8 @@ def main():
 
         with open(manifest_path) as f:
             manifest = json.load(f)
-        session_overlap = manifest.get("overlap_frames")
+        session_overlap         = manifest.get("overlap_frames")
+        session_overlap_per_seg = manifest.get("overlap_per_segment")
 
         skipped = []
         for seg in manifest["segments"]:
@@ -692,12 +865,25 @@ def main():
                 idx_j = projected_frame_indices(exp_dirs[j])
 
                 if idx_i and idx_j:
-                    n_overlap = min(effective_overlap, len(idx_i), len(idx_j))
-                    # Drop the first `warmup` overlap frames on the head side:
-                    # MASt3R's pose at seg_j startup is often unreliable (visible
-                    # as red pose-jump bars in eval/pose_trajectory.png). We
-                    # shift both sides of the pairing back by the same amount so
-                    # tail[k] and head[k] still refer to the same source frame.
+                    # Per-pair overlap: plan E's block_overlap_extra makes
+                    # adjacent overlaps vary, so read from the per-segment
+                    # list when available. Fall back to the legacy int.
+                    if session_overlap_per_seg is not None and j < len(session_overlap_per_seg):
+                        pair_overlap = int(session_overlap_per_seg[j])
+                    elif session_overlap is not None:
+                        pair_overlap = int(session_overlap)
+                    else:
+                        pair_overlap = args.overlap_frames
+
+                    # Cap by user request and by what each segment actually has.
+                    pair_overlap = min(pair_overlap, len(idx_i), len(idx_j))
+                    n_overlap    = min(args.overlap_frames, pair_overlap)
+
+                    # Warmup: skip the FIRST `warmup` overlap frames on the
+                    # source (head) side because MASt3R startup poses are
+                    # unreliable. The corresponding TAIL frames must also be
+                    # skipped so tail[k] / head[k] still index the same source
+                    # frame.
                     warmup = max(0, args.head_warmup_skip)
                     paired = n_overlap - warmup
                     if paired < 3:
@@ -705,22 +891,52 @@ def main():
                               f"only {paired} paired frames (<3); ignoring warmup.")
                         warmup = 0
                         paired = n_overlap
+
+                    # IMPORTANT — with plan E's flanking overlap, the LAST
+                    # `paired` frames of seg_i correspond to the LAST `paired`
+                    # frames of seg_j's overlap window, NOT the first. seg_i's
+                    # tail[k] and seg_j's head[k] must refer to the same
+                    # source frame for pose composition to be valid.
+                    #
+                    #   overlap zone in source: [src_a, src_b]   (pair_overlap frames)
+                    #   In seg_i (tail):  idx_i[-pair_overlap:]  spans [src_a, src_b]
+                    #   In seg_j (head):  idx_j[:pair_overlap]   spans [src_a, src_b]
+                    #
+                    # We pick the LAST `paired` from each (skipping `warmup`
+                    # at the head start), so the pairing covers source frames
+                    # [src_a + warmup, src_b]:
                     tail_indices = idx_i[-paired:]
-                    head_indices = idx_j[warmup:warmup + paired]
+                    head_start   = pair_overlap - paired
+                    head_indices = idx_j[head_start : head_start + paired]
                     pose_init = compute_pose_based_init(
                         exp_dirs[i], exp_dirs[j], tail_indices, head_indices)
                     if pose_init is not None:
                         print(f"\n    pose init: seg_{i} frames {tail_indices[0]}-"
                               f"{tail_indices[-1]} ↔ seg_{j} frames "
                               f"{head_indices[0]}-{head_indices[-1]}"
-                              f"  (warmup_skip={warmup})", end="")
+                              f"  (pair_overlap={pair_overlap}, warmup={warmup})",
+                              end="")
+
+            # Load full per-segment poses for local-ICP region discovery
+            # (adjacent pairs only — non-adjacent pairs use FPFH/PCA paths
+            # and don't benefit from this).
+            source_poses_full = (_load_all_poses(exp_dirs[j])
+                                 if is_adjacent else None)
+            target_poses_full = (_load_all_poses(exp_dirs[i])
+                                 if is_adjacent else None)
 
             T, info, scale, ok = pairwise_registration(
                 clouds_down[j], clouds_down[i],  # source=j, target=i
                 fpfhs[j], fpfhs[i],
                 clouds_full[j], clouds_full[i],
                 reg_voxel, args.fitness_threshold,
-                pose_init=pose_init)
+                pose_init=pose_init,
+                source_exp_dir=exp_dirs[j] if is_adjacent else None,
+                target_exp_dir=exp_dirs[i] if is_adjacent else None,
+                source_poses_full=source_poses_full,
+                target_poses_full=target_poses_full,
+                local_icp_neighbor_radius=args.local_icp_radius,
+                enable_local_icp=(not args.no_local_icp))
 
             if ok:
                 pairwise_scales[(i, j)] = scale

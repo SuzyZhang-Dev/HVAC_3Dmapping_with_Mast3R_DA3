@@ -125,10 +125,120 @@ def auto_cuts(frame_dirs: list, segment_frames: int) -> list:
     return cuts
 
 
+# ── Static-block-aware cutting ────────────────────────────────────────────────
+def load_static_blocks_manifest(exp_dir: Path) -> list | None:
+    """Return the static_blocks list from <exp_dir>/static_blocks.json, or None.
+
+    Each entry has keys: id, first_frame, last_frame, n_frames.
+    The list is filtered to blocks fully inside [0, len(frames)). Returns None
+    if the manifest is missing (legacy session, fall back to time-based cuts).
+    """
+    manifest_path = Path(exp_dir) / "static_blocks.json"
+    if not manifest_path.exists():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text())
+    except Exception as e:
+        print(f"[WARN] Could not parse {manifest_path}: {e}")
+        return None
+    blocks = data.get("static_blocks") or []
+    # Defensive: sort by first_frame (manifest order is already correct, but
+    # if it were edited by hand the algorithm needs monotonic input).
+    blocks = sorted(blocks, key=lambda b: b["first_frame"])
+    return blocks
+
+
+def auto_cuts_from_blocks(n_total_frames: int,
+                          blocks: list,
+                          target_segment_frames: int,
+                          min_segment_frames: int = 30,
+                          block_overlap_extra: int = 5) -> tuple[list, list]:
+    """Decide cut points by walking through static blocks in order.
+
+    Overlap policy: both segments around a cut share the static block AND
+    `block_overlap_extra` flanking frames on each side. That gives pose-based
+    init a real trajectory baseline (not just one stationary point), which
+    is essential for resolving yaw inside long corridors. See plan E.
+
+      seg_(i-1) end:   block.last_frame + 1 + post_extra
+      seg_i start:     block.first_frame - pre_extra
+      overlap zone:    [first_frame - pre_extra, last_frame + post_extra]
+                       (block + pre_extra + post_extra frames)
+
+    `pre_extra` is clamped so it doesn't extend into the previous cut, and
+    `post_extra` is clamped so the cut stays within total frames.
+
+    A block is taken as a cut only if the resulting segment is at least
+    `target_segment_frames` long. Trailing cuts that would leave a stub
+    shorter than `min_segment_frames` are dropped.
+
+    Returns (cuts, overlaps): two parallel lists of length N+1 where
+        cuts[0] = 0,  overlaps[0] = 0    (seg_0 starts at frame 0, no overlap)
+        cuts[i] = logical start frame of segment i (before applying overlap)
+        overlaps[i] = head overlap of segment i (frames shared with segment i-1)
+    """
+    cuts: list[int]     = [0]
+    overlaps: list[int] = [0]
+    extra = max(0, int(block_overlap_extra))
+
+    for block in blocks:
+        first = int(block["first_frame"])
+        last  = int(block["last_frame"])
+        n     = int(block["n_frames"])
+
+        # Clamp extras to segment / data boundaries.
+        pre_extra  = min(extra, max(0, first - cuts[-1]))
+        post_extra = min(extra, max(0, n_total_frames - last - 1))
+
+        cut_pt   = last + 1 + post_extra
+        overlap  = n + pre_extra + post_extra
+        seg_size = cut_pt - cuts[-1]
+
+        if seg_size >= target_segment_frames:
+            cuts.append(cut_pt)
+            overlaps.append(overlap)
+
+    # Drop a trailing cut if it leaves a stub segment. We do this in a loop
+    # because dropping one cut may reveal that the new last segment is also
+    # too small (rare but possible with closely-spaced late blocks).
+    while len(cuts) > 1:
+        last_cut, last_overlap = cuts[-1], overlaps[-1]
+        residual_start = last_cut - last_overlap
+        residual_size  = n_total_frames - residual_start
+        if residual_size < min_segment_frames:
+            cuts.pop()
+            overlaps.pop()
+        else:
+            break
+
+    return cuts, overlaps
+
+
 # ── Session builder ────────────────────────────────────────────────────────────
-def build_segments(frame_dirs: list, cuts: list, overlap: int,
+def build_segments(frame_dirs: list, cuts: list, overlaps,
                    source_exp_dir: Path, session_dir: Path,
                    source_warmup_skip: int = 0):
+    """Materialise segments from a cut list.
+
+    `overlaps` may be either:
+      - int: legacy uniform overlap applied to every segment except seg_0
+      - list[int] of length len(cuts): per-segment head overlap, with
+        overlaps[0]==0 (seg_0 has no head overlap).
+    """
+    # Normalise overlaps to a per-segment list so the loop below is uniform.
+    if isinstance(overlaps, int):
+        per_seg_overlap = [0] + [overlaps] * (len(cuts) - 1)
+    else:
+        per_seg_overlap = list(overlaps)
+        if len(per_seg_overlap) != len(cuts):
+            raise ValueError(
+                f"overlaps list length {len(per_seg_overlap)} must match "
+                f"cuts length {len(cuts)}")
+        if per_seg_overlap and per_seg_overlap[0] != 0:
+            print(f"[WARN] overlaps[0]={per_seg_overlap[0]} non-zero — "
+                  f"seg_0 has no preceding segment; forcing to 0.")
+            per_seg_overlap[0] = 0
+
     ts             = datetime.now().strftime("%Y%m%d_%H%M%S")
     boundaries     = list(cuts) + [len(frame_dirs)]
     segments_meta  = []
@@ -137,7 +247,7 @@ def build_segments(frame_dirs: list, cuts: list, overlap: int,
         if seg_idx == 0:
             seg_start = max(start, source_warmup_skip)
         else:
-            seg_start = max(0, start - overlap)
+            seg_start = max(0, start - per_seg_overlap[seg_idx])
 
         seg_dir    = session_dir / f"seg_{seg_idx:03d}" / f"exp_{ts}"
         frames_dir = seg_dir / "frames"
@@ -151,8 +261,13 @@ def build_segments(frame_dirs: list, cuts: list, overlap: int,
             for src_file in src.iterdir():
                 os.link(src_file, dest / src_file.name)
 
-        # Copy experiment-level files
-        for fname in ["config.txt", "stereo_intrinsics.json"]:
+        # Copy experiment-level files. static_blocks.json is included so each
+        # segment knows which of its frames belong to a static block (the
+        # block ids/indices are still in the source frame index space; the
+        # downstream consumer must re-map via source_start if it needs
+        # in-segment indices).
+        for fname in ["config.txt", "stereo_intrinsics.json",
+                      "static_blocks.json"]:
             src_file = source_exp_dir / fname
             if src_file.exists():
                 shutil.copy2(src_file, seg_dir / fname)
@@ -172,14 +287,21 @@ def build_segments(frame_dirs: list, cuts: list, overlap: int,
             "frame_count":   end - seg_start,
             "source_start":  seg_start,
             "source_end":    end - 1,
+            "head_overlap":  n_overlap,
         })
 
+    # overlap_frames stays as a single int for backward compat with
+    # stitch_multiway (it uses it as an upper cap on pose-init frames). Use
+    # max of the actual per-segment overlaps so the cap is loose enough.
+    overlap_max = max(per_seg_overlap) if per_seg_overlap else 0
+
     manifest = {
-        "source_exp_dir": str(source_exp_dir.resolve()),
-        "created":        datetime.now().isoformat(),
-        "segment_count":  len(segments_meta),
-        "overlap_frames": overlap,
-        "segments":       segments_meta,
+        "source_exp_dir":      str(source_exp_dir.resolve()),
+        "created":             datetime.now().isoformat(),
+        "segment_count":       len(segments_meta),
+        "overlap_frames":      overlap_max,
+        "overlap_per_segment": per_seg_overlap,
+        "segments":            segments_meta,
     }
     with open(session_dir / "segments.json", "w") as f:
         json.dump(manifest, f, indent=2)
@@ -197,10 +319,34 @@ def main():
                         help="Generate contact sheet and exit")
     parser.add_argument("--cuts",           type=str, default=None,
                         help="Comma-separated cut frame indices (manual mode)")
-    parser.add_argument("--segment_frames", type=int, default=70,
-                        help="Frames per segment in auto mode (default: 70)")
+    parser.add_argument("--segment_frames", type=int, default=30,
+                        help="Minimum frames a segment must accumulate before "
+                             "a static block is taken as a cut point "
+                             "(default: 30). Blocks that arrive earlier are "
+                             "kept inside the current segment (still usable "
+                             "for gravity alignment). Set to 0 to cut at "
+                             "every block; raise if operators stop too "
+                             "frequently and you want larger segments. "
+                             "In legacy (no-manifest) mode this is the hard "
+                             "interval for time-based cuts.")
     parser.add_argument("--overlap_frames", type=int, default=5,
-                        help="Overlap frames between adjacent segments (default: 5)")
+                        help="Overlap frames in legacy (no-manifest) auto "
+                             "mode (default: 5). Ignored when cutting from "
+                             "the static-block manifest — per-cut overlap is "
+                             "set to the block's own n_frames.")
+    parser.add_argument("--min_segment_frames", type=int, default=30,
+                        help="Drop a trailing block-aware cut if it would "
+                             "leave a residual segment shorter than this "
+                             "(default: 30).")
+    parser.add_argument("--block_overlap_extra", type=int, default=5,
+                        help="In block-aware mode, also share this many "
+                             "frames on EACH side of the static block "
+                             "between adjacent segments. Default 5 gives a "
+                             "~2-3m trajectory baseline at 2 FPS, enough to "
+                             "anchor corridor yaw during pose-based init.")
+    parser.add_argument("--no_blocks", action="store_true",
+                        help="Force legacy time-based auto cuts even when "
+                             "static_blocks.json exists.")
     parser.add_argument("--output",         type=str, default=None,
                         help="Session output directory (default: auto-named sibling)")
     args = parser.parse_args()
@@ -226,15 +372,38 @@ def main():
         print(f"\nOpen {preview_path} to identify cut points, then re-run with --cuts.")
         return
 
-    # Cut points
+    # Cut points + overlap policy. Priority:
+    #   1. --cuts manual   → uniform --overlap_frames
+    #   2. static_blocks.json (unless --no_blocks) → per-block overlap
+    #   3. legacy auto_cuts → uniform --overlap_frames
+    overlaps = None
     if args.cuts:
         cuts = [int(x.strip()) for x in args.cuts.split(",")]
         print(f"[segment] Manual cuts at frames: {cuts}")
+        overlaps = args.overlap_frames
     else:
-        cuts = auto_cuts(frame_dirs, args.segment_frames)
-        print(f"[segment] Auto cuts (segment_frames={args.segment_frames}): {cuts}")
+        blocks = None if args.no_blocks else load_static_blocks_manifest(exp_dir)
+        if blocks is not None:
+            cuts, overlaps = auto_cuts_from_blocks(
+                len(frame_dirs), blocks,
+                target_segment_frames=args.segment_frames,
+                min_segment_frames=args.min_segment_frames,
+                block_overlap_extra=args.block_overlap_extra)
+            print(f"[segment] Block-aware cuts from "
+                  f"{len(blocks)} static block(s)  "
+                  f"(block_overlap_extra={args.block_overlap_extra}):  "
+                  f"cuts={cuts}  overlaps={overlaps}")
+        else:
+            cuts = auto_cuts(frame_dirs, args.segment_frames)
+            overlaps = args.overlap_frames
+            tag = "no_blocks flag set" if args.no_blocks else "no static_blocks.json"
+            print(f"[segment] Legacy auto cuts ({tag}, "
+                  f"segment_frames={args.segment_frames}): {cuts}")
 
-    print(f"[segment] {len(cuts)} segment(s), overlap={args.overlap_frames}")
+    if isinstance(overlaps, list):
+        print(f"[segment] {len(cuts)} segment(s), per-seg overlap={overlaps}")
+    else:
+        print(f"[segment] {len(cuts)} segment(s), uniform overlap={overlaps}")
 
     # Output session directory
     if args.output:
@@ -247,7 +416,7 @@ def main():
     if source_warmup_skip > 0:
         print(f"[segment] Dropping first {source_warmup_skip} warmup frame(s) at seg_000 start")
 
-    build_segments(frame_dirs, cuts, args.overlap_frames, exp_dir, session_dir,
+    build_segments(frame_dirs, cuts, overlaps, exp_dir, session_dir,
                    source_warmup_skip=source_warmup_skip)
 
     print(f"\nNext — run MASt3R on each segment:")
