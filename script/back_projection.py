@@ -95,6 +95,20 @@ def main():
                              "Adds ~50-300 MB per segment depending on cloud "
                              "density; without it stitch falls back to "
                              "pose-init only.")
+    parser.add_argument("--flatten_z", action="store_true",
+                        help="Plan P: subtract a linear trend from the camera "
+                             "Z trajectory before back-projection. Assumes "
+                             "the operator walked at roughly constant height "
+                             "(single-floor inspection) so the linear slope "
+                             "is MASt3R reconstruction drift. Use ONLY for "
+                             "single-floor captures — destroys legitimate "
+                             "vertical motion (stairs, ducking, ladders).")
+    parser.add_argument("--flatten_z_target", type=float, default=0.0,
+                        help="Target camera Z (m) after Plan P flattening "
+                             "(default 0). Each segment's Z trajectory is "
+                             "centred on this value, giving consistent "
+                             "camera height across all segments and a "
+                             "near-zero inter-segment Z offset at stitch.")
     parser.add_argument("--skip_frames", type=str, default=None,
                         help="Comma-separated frame indices to skip (e.g. 0,24,25)")
     parser.add_argument("--max_depth", type=float, default=6.0,
@@ -279,12 +293,46 @@ def main():
         # common metric scale, so stitch_multiway only needs rigid alignment.
         poses_metric = poses.copy()
         poses_metric[:, :3, 3] /= stereo_scale
+
+        # Plan P: optional linear Z-detrending. MASt3R reconstructs corridor
+        # forward-motion with substantial vertical drift (e.g. several metres
+        # over 30s), even though the operator walked horizontally. On
+        # single-floor captures the operator's hand-held camera height is
+        # effectively constant, so any linear slope in the Z trajectory is
+        # reconstruction error. Subtract it here and recentre to a global
+        # target, which makes adjacent segments agree on Z at the overlap
+        # (eliminating the inter-segment Z stack-up after stitch).
+        flatten_diag = None
+        if args.flatten_z and len(poses_metric) >= 5:
+            Z = poses_metric[:, 2, 3].copy()
+            t = np.arange(len(Z))
+            a_z, b_z = np.polyfit(t, Z, 1)
+            Z_trend = a_z * t + b_z
+            Z_corrected = Z - Z_trend + args.flatten_z_target
+            poses_metric[:, 2, 3] = Z_corrected
+            flatten_diag = {
+                "applied":              True,
+                "slope_m_per_frame":    float(a_z),
+                "intercept_m":          float(b_z),
+                "original_z_range_m":   float(Z.max() - Z.min()),
+                "corrected_z_std_m":    float(Z_corrected.std()),
+                "target_z_m":           float(args.flatten_z_target),
+            }
+            print(f"  [flatten_z] removed linear drift "
+                  f"({a_z:+.4f} m/frame, total {Z.max()-Z.min():.2f} m); "
+                  f"new Z std = {Z_corrected.std():.3f} m around "
+                  f"{args.flatten_z_target:+.2f} m")
+        elif args.flatten_z:
+            print(f"  [flatten_z] skipped: only {len(poses_metric)} frames "
+                  f"(need ≥5 for a stable linear fit)")
+
         np.save(str(mast3r_dir / "poses_metric.npy"), poses_metric)
         metric_info = {
             "mast3r_to_metric": float(1.0 / stereo_scale),
             "stereo_scale":     float(stereo_scale),
             "use_aligned":      bool(args.use_aligned),
             "n_correspondences": int(len(all_d)),
+            "flatten_z":         flatten_diag,
         }
         (mast3r_dir / "metric_scale.json").write_text(
             json.dumps(metric_info, indent=2))

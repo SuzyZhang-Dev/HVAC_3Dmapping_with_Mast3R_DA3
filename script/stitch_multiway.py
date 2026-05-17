@@ -820,9 +820,21 @@ def main():
     print(f"\n[2/4] Pairwise registration ({N*(N-1)//2} pairs)...")
     pose_graph = o3d.pipelines.registration.PoseGraph()
 
-    # Add nodes (one per segment, initial pose = identity)
-    for i in range(N):
+    # IMPORTANT: nodes are pre-allocated as identity here, but their poses
+    # are OVERWRITTEN in the adjacent-edge loop below using accumulated
+    # odometry. Open3D's pose graph optimizer is non-convex for relative
+    # rotations beyond ~45°; with identity init and a large yaw edge (e.g.
+    # 96° at an L-corner) it converges to a mirror-image local minimum that
+    # puts the segment on a tilted plane. Chaining
+    # `node[j].pose = node[i].pose @ T_pairwise` keeps the init in the
+    # correct basin so optimization actually refines (rather than discovers)
+    # the answer. Pre-allocating all N nodes lets non-adjacent loop-closure
+    # edges reference any node id during the main loop without ordering
+    # constraints.
+    for _ in range(N):
         pose_graph.nodes.append(o3d.pipelines.registration.PoseGraphNode(np.eye(4)))
+    node_init_poses = [np.eye(4)] * N
+    node_init_poses[0] = np.eye(4)   # reference
 
     # Track pairwise scale estimates to compute per-segment scale
     # pairwise_scales[(i,j)] = scale to apply to seg_j to match seg_i's size
@@ -941,12 +953,39 @@ def main():
             if ok:
                 pairwise_scales[(i, j)] = scale
                 uncertain = not is_adjacent
+                # IMPORTANT — convention fix. pairwise_registration was called
+                # with source=clouds_down[j], target=clouds_down[i], so the
+                # returned T maps seg_j → seg_i. Open3D's PoseGraphEdge stores
+                # T as "source frame → target frame", so we must put j as
+                # source and i as target. Calling it with (i, j, T) (as the
+                # code did historically) inverts the relation and Open3D ends
+                # up setting node[j].pose = inv(T), which produces a merged
+                # cloud where adjacent segments don't align (the symptom that
+                # surfaced as a 20° tilt + 8m offset after the R_imu_to_cam
+                # fix exposed it).
                 pose_graph.edges.append(
                     o3d.pipelines.registration.PoseGraphEdge(
-                        i, j, T, info, uncertain=uncertain))
+                        j, i, T, info, uncertain=uncertain))
                 print(f" ✓")
+
+                # Chain odometry for the NEXT adjacent edge so node[j] starts
+                # in the right basin. Open3D's optimization isn't reliable
+                # past ~45° relative yaw from identity init — for an L-corner
+                # at 96° it converges to a 180°-flip-plus-tilt mirror state.
+                # Pre-loading node[j].pose = node[i].pose @ T fixes this.
+                # Loop-closure (non-adjacent) edges don't update the init
+                # chain — they only contribute as constraints in optimization.
+                if is_adjacent:
+                    node_init_poses[j] = node_init_poses[i] @ T
+                    pose_graph.nodes[j].pose = node_init_poses[j]
             else:
                 print(f" ✗ (below threshold)")
+                if is_adjacent:
+                    # Adjacent edge failed → can't chain odometry further.
+                    # Fall back to the last known init so the next adjacent
+                    # pair (if any) can pick up the chain.
+                    node_init_poses[j] = node_init_poses[i].copy()
+                    pose_graph.nodes[j].pose = node_init_poses[j]
 
     # Check connectivity
     n_edges = len(pose_graph.edges)

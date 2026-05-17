@@ -86,12 +86,41 @@ def parse_imu_json(imu_path):
     return a, g
 
 
-def detect_static_frames(frame_dirs, motion_thr_deg):
-    """Frames whose per-frame gyro angular delta is below threshold (degrees).
+def detect_static_block_frames(frame_dirs):
+    """Frames flagged `static_block: true` in their imu.json (plan J).
+
+    Written during capture by the MotionState detector, which requires BOTH
+    gyro magnitude below threshold AND acceleration-norm std below threshold
+    sustained for ≥2 s. That is, these are truly stationary samples, free of
+    the linear-motion contamination that pollutes the gyro-only heuristic
+    when the operator is walking smoothly.
+
+    Returns an empty list for legacy captures that don't have the field.
+    """
+    static = []
+    for i, d in enumerate(frame_dirs):
+        imu_path = d / "imu.json"
+        if not imu_path.exists():
+            continue
+        try:
+            data = json.loads(imu_path.read_text())
+        except Exception:
+            continue
+        if data.get("static_block") is True:
+            static.append(i)
+    return static
+
+
+def detect_static_frames_gyro(frame_dirs, motion_thr_deg):
+    """Legacy: frames whose per-frame gyro angular delta is below threshold.
 
     `gyro_integrated_deg` in imu.json is cumulative since capture start, so
     raw values grow unboundedly. We use the delta between consecutive frames
     as the instantaneous motion estimate. Frame 0 is excluded (no baseline).
+
+    Catches frames where the operator wasn't ROTATING, but happily includes
+    smoothly-walking frames whose linear accel pollutes the gravity median.
+    Used as the fallback when static_block:true frames aren't available.
     """
     static = []
     prev_accum = None
@@ -110,6 +139,43 @@ def detect_static_frames(frame_dirs, motion_thr_deg):
                 static.append(i)
         prev_accum = accum
     return static
+
+
+def detect_static_frames(frame_dirs, motion_thr_deg, prefer_static_blocks=True):
+    """Pick the highest-quality static frame set available for gravity fit.
+
+    Priority:
+      1. static_block:true frames (plan J) — gyro + accel-std verified during
+         capture; cleanest IMU samples.
+      2. Gyro-only fallback — for legacy captures or when too few static-block
+         frames exist (<3).
+
+    Prints a one-line diagnostic comparing the two pools so the operator can
+    see how many gyro-only samples would have been "polluted" walking frames.
+    """
+    block_frames = detect_static_block_frames(frame_dirs)
+    gyro_frames  = detect_static_frames_gyro(frame_dirs, motion_thr_deg)
+
+    n_block, n_gyro = len(block_frames), len(gyro_frames)
+    print(f"  Static-frame candidates:  static_block:true={n_block}  "
+          f"gyro<{motion_thr_deg}°={n_gyro}  "
+          f"Δ={n_gyro - n_block} extra gyro-only frames "
+          f"(potentially polluted by walking-induced linear accel)")
+
+    if prefer_static_blocks and n_block >= 3:
+        print(f"  → Using {n_block} static_block frames (plan J).")
+        return block_frames
+
+    if prefer_static_blocks and n_block > 0:
+        print(f"  → Only {n_block} static_block frames (need ≥3); "
+              f"falling back to gyro-only.")
+    elif prefer_static_blocks:
+        print(f"  → No static_block frames available; "
+              f"falling back to gyro-only (legacy capture).")
+    else:
+        print(f"  → --no_static_blocks: forced to gyro-only mode.")
+
+    return gyro_frames
 
 
 def estimate_gravity_world(frame_dirs, poses, static_indices, R_imu_to_cam):
@@ -179,6 +245,11 @@ def main():
     parser.add_argument("--z_up", action="store_true", default=True,
                         help="Align world so Z points up (default). "
                              "Gravity aligned to (0,0,-1).")
+    parser.add_argument("--no_static_blocks", action="store_true",
+                        help="Disable plan-J preference for `static_block: "
+                             "true` frames. Falls back to gyro-only static "
+                             "detection (the legacy behaviour). Useful for "
+                             "old captures or for A/B testing.")
     args = parser.parse_args()
 
     paths = get_paths(args.exp_dir)
@@ -226,8 +297,9 @@ def main():
         print(f"[WARN] {len(frame_dirs)} frame dirs vs {len(poses)} poses")
     frame_dirs = frame_dirs[:len(poses)]
 
-    static = detect_static_frames(frame_dirs, args.motion_threshold_deg)
-    print(f"Static frames (motion < {args.motion_threshold_deg}°): "
+    static = detect_static_frames(frame_dirs, args.motion_threshold_deg,
+                                   prefer_static_blocks=not args.no_static_blocks)
+    print(f"Static frames selected: "
           f"{len(static)} / {len(frame_dirs)} — indices: {static}")
     if len(static) < 3:
         print(f"[ERROR] Need ≥3 static frames. Relax --motion_threshold_deg "

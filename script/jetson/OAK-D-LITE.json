@@ -78,8 +78,9 @@
                             "y": -0.2,
                             "z": -0.6439
                             },
+                        "_comment": "Empirically corrected r 90 -> 180. With r=90 the IMU gravity reading mapped to camera -Z (looking up); with r=180 it correctly maps to camera +Y (down) for an upright forward-facing camera.",
                         "rotation":{
-                            "r": 90,
+                            "r": 180,
                             "p": 0,
                             "y": 0
                             }
