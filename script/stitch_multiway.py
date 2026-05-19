@@ -342,17 +342,20 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
     # non-yaw component in R_avg is per-segment gravity-estimation residual,
     # not a real physical rotation, and amplifies into large Z offsets when
     # composed across multiple segments. Project to pure yaw.
-    # 2026-04-29: yaw-only projection temporarily disabled to test whether
-    # the merge-misfit is caused by per-segment gravity-estimation error
-    # (only 4-6 static frames per segment → ~3° error each → ~6° relative
-    # non-yaw discarded). Using full R_avg is only safe for 2-segment chains;
-    # restore yaw-only before stitching ≥3 segments.
-    # yaw = float(np.arctan2(R_avg[1, 0], R_avg[0, 0]))
-    # cy, sy = np.cos(yaw), np.sin(yaw)
-    # R_yaw = np.array([[cy, -sy, 0.0],
-    #                   [sy,  cy, 0.0],
-    #                   [0.0, 0.0, 1.0]])
-    R_yaw = R_avg
+    #
+    # HISTORICAL NOTE: yaw-only projection was disabled on 2026-04-29 to
+    # debug per-segment gravity error and someone forgot to restore it.
+    # Symptom of running without yaw projection: each adjacent edge silently
+    # carries ~3-6° of non-yaw tilt; the chain compounds it into meters of
+    # Z drift and the (0,1) merge shows an L-shape instead of T-shape
+    # because seg_j is twisted off the gravity plane. The diagnostic
+    # non_yaw_discarded was also bogus when projection was off (R_residual
+    # collapsed to identity because R_yaw == R_avg).
+    yaw = float(np.arctan2(R_avg[1, 0], R_avg[0, 0]))
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    R_yaw = np.array([[cy, -sy, 0.0],
+                      [sy,  cy, 0.0],
+                      [0.0, 0.0, 1.0]])
 
     # Diagnostic: how much non-yaw rotation we discarded
     R_residual = R_yaw.T @ R_avg
@@ -627,6 +630,7 @@ def pairwise_registration(source_down, target_down,
     best_fitness = -1
     best_T = None
     best_label = None
+    best_rmse_init = float("inf")
     top3 = []
 
     for label, T_init in all_candidates:
@@ -642,6 +646,7 @@ def pairwise_registration(source_down, target_down,
             best_fitness = icp.fitness
             best_T = icp.transformation
             best_label = label
+            best_rmse_init = icp.inlier_rmse
 
     # Print top 3 for diagnostics
     top3.sort(key=lambda x: -x[0])
@@ -694,8 +699,82 @@ def pairwise_registration(source_down, target_down,
     print(f"      Winner: [{best_label}] fitness={best_fitness:.3f} scale={scale:.3f}  "
           f"non_yaw_discarded={non_yaw_loop_deg:.2f}°")
 
+    # ─── Loop-ICP polish ─────────────────────────────────────────────────
+    # RANSAC+yaw projection gives a coarse T (RMSE typically 0.15-0.20m at
+    # reg_voxel=0.15). Without polish, info matrix is weak compared to
+    # adjacent edges (RMSE ~0.02m) and Open3D's line-process auto-prunes
+    # the loop edges in global_optimization regardless of
+    # edge_prune_threshold value. Polish at a tighter distance brings RMSE
+    # closer to adjacent-edge scale so the loop edges survive optimization.
+    #
+    # NOTE on fitness comparability: RANSAC's fitness was computed at
+    # dist=voxel_size*3.0=0.45m (line 635), polish runs at dist_fine=0.225m
+    # (half that). Fitness values are NOT directly comparable across
+    # different correspondence distances. We use RMSE for the accept
+    # decision instead (RMSE in metres, absolute, comparable).
+    polish_dist = dist_fine                       # 0.225m at reg_voxel=0.15
+    info_dist   = dist_fine * 0.5                 # 0.11m for tighter info
+    polished = False
+    try:
+        polish_result = o3d.pipelines.registration.registration_icp(
+            source_down, target_down,
+            max_correspondence_distance=polish_dist,
+            init=best_T,
+            estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+        )
+        T_polish = polish_result.transformation
+        # Re-project to yaw-only (gravity-aligned constraint).
+        R_p = T_polish[:3, :3]
+        yaw_p = float(np.arctan2(R_p[1, 0], R_p[0, 0]))
+        cy_p, sy_p = np.cos(yaw_p), np.sin(yaw_p)
+        R_yaw_p = np.array([[cy_p, -sy_p, 0.0],
+                            [sy_p,  cy_p, 0.0],
+                            [0.0,   0.0,  1.0]])
+        R_res_p = R_yaw_p.T @ R_p
+        non_yaw_p = float(np.rad2deg(np.arccos(np.clip(
+            (np.trace(R_res_p) - 1) / 2, -1.0, 1.0))))
+        dt_polish = float(np.linalg.norm(T_polish[:3, 3] - best_T[:3, 3]))
+
+        rmse_init   = best_rmse_init                  # from RANSAC stage
+        rmse_polish = polish_result.inlier_rmse
+
+        # Accept polish if (all of):
+        #   • RMSE improved (polish actually lowered residual)
+        #   • Final RMSE absolute is in a reasonable band (≤ polish_dist)
+        #   • Gravity constraint still holds (yaw-only projection valid)
+        #   • Translation jump small (didn't drift to wrong local minimum)
+        accept = (
+            rmse_polish < rmse_init and
+            rmse_polish < polish_dist and
+            non_yaw_p < 5.0 and
+            dt_polish < 1.0
+        )
+        if accept:
+            best_T = np.eye(4)
+            best_T[:3, :3] = R_yaw_p
+            best_T[:3, 3]  = T_polish[:3, 3]
+            best_fitness = polish_result.fitness
+            print(f"      loop-ICP polished: rmse {rmse_init:.4f} → {rmse_polish:.4f}  "
+                  f"fitness={polish_result.fitness:.3f}  "
+                  f"non_yaw={non_yaw_p:.2f}°  dt={dt_polish*100:.1f}cm")
+            polished = True
+        else:
+            reasons = []
+            if rmse_polish >= rmse_init:    reasons.append(f"rmse_up({rmse_polish:.3f}≥{rmse_init:.3f})")
+            if rmse_polish >= polish_dist:  reasons.append(f"rmse_big({rmse_polish:.3f}≥{polish_dist:.3f})")
+            if non_yaw_p >= 5.0:            reasons.append(f"non_yaw({non_yaw_p:.1f}°)")
+            if dt_polish >= 1.0:            reasons.append(f"dt({dt_polish*100:.0f}cm)")
+            print(f"      loop-ICP polish rejected ({','.join(reasons)}): "
+                  f"rmse {rmse_init:.4f} → {rmse_polish:.4f}  "
+                  f"non_yaw={non_yaw_p:.2f}°  dt={dt_polish*100:.1f}cm")
+    except Exception as e:
+        print(f"      loop-ICP polish failed: {e}")
+
+    # Use tighter info distance after polish to lift the info matrix
+    # closer to adjacent-edge scale. Falls back to dist_fine if not polished.
+    info_distance = info_dist if polished else dist_fine
     info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-        source_down, target_down, dist_fine, best_T)
+        source_down, target_down, info_distance, best_T)
 
     return best_T, info, scale, True
 
@@ -732,9 +811,39 @@ def main():
                              "(after pose-init) is within this distance of a "
                              "target camera are taken as observing the same "
                              "physical region. Default 1.0 m.")
+    parser.add_argument("--known_loops", type=str, default="",
+                        help="Comma-separated list of known loop-closure pairs "
+                             "to attempt, e.g. '0-3' for a single trajectory "
+                             "that returns to origin, or '0-3,0-2' for two. "
+                             "When set, ONLY adjacent pairs (i,i+1) plus these "
+                             "explicit pairs are tried — all other speculative "
+                             "non-adjacent pairs are skipped entirely. Use this "
+                             "when you know the trajectory topology a priori "
+                             "(closed loop, branching, etc.) to avoid RANSAC "
+                             "false positives in repetitive geometry. Default: "
+                             "empty (try all C(N,2) pairs, current behavior).")
     parser.add_argument("--no_viewer", action="store_true")
     parser.add_argument("--output", type=str, default=None)
     args = parser.parse_args()
+
+    # Parse --known_loops into a set of (i,j) tuples (i < j).
+    known_loops = set()
+    if args.known_loops.strip():
+        for pair_str in args.known_loops.split(","):
+            pair_str = pair_str.strip()
+            if not pair_str:
+                continue
+            try:
+                a, b = pair_str.split("-")
+                i, j = int(a), int(b)
+                if i == j:
+                    print(f"[WARN] --known_loops: ignoring self-pair {pair_str}")
+                    continue
+                known_loops.add((min(i, j), max(i, j)))
+            except (ValueError, IndexError):
+                print(f"[ERROR] --known_loops: cannot parse '{pair_str}' "
+                      f"(expected format like '0-3')")
+                sys.exit(1)
 
     # ── Resolve segment list ──
     exp_dirs = []
@@ -778,6 +887,81 @@ def main():
     elif args.segments:
         exp_dirs = [Path(s) for s in args.segments]
         output_path = args.output or "merged_multiway.ply"
+
+        # Try to auto-detect a session manifest from the segment paths so that
+        # --segments behaves consistently with --session_dir for overlap-frame
+        # selection. Without this, pose_based init pairs the WRONG frames
+        # (e.g. seg_j's frames 0-9 — MASt3R warmup — instead of frames 10-19
+        # which are the actual overlap zone under Plan E's block_overlap_extra).
+        # The auto-detect walks up two levels from each exp_dir:
+        #   <session_dir>/seg_<NNN>/<exp_dir>
+        # and looks for segments.json.
+        candidate_sessions = set()
+        for exp_dir in exp_dirs:
+            possible = exp_dir.parent.parent
+            if (possible / "segments.json").exists():
+                candidate_sessions.add(possible)
+        if len(candidate_sessions) == 1:
+            auto_session = candidate_sessions.pop()
+            with open(auto_session / "segments.json") as f:
+                manifest = json.load(f)
+            full_overlap_per_seg = manifest.get("overlap_per_segment")
+            full_session_overlap = manifest.get("overlap_frames")
+
+            # Map each passed exp_dir to its index in the manifest, so
+            # overlap_per_segment[j_in_manifest] refers to the correct entry
+            # even when user passes a subset (e.g. only seg_0 and seg_1).
+            manifest_indices = []
+            manifest_exp_dirs = []
+            for seg in manifest["segments"]:
+                me = Path(seg["exp_dir"])
+                if not me.exists():
+                    me = auto_session / seg["segment_dir"]
+                    cands = list(me.glob("exp_*"))
+                    if cands:
+                        me = cands[0]
+                manifest_exp_dirs.append(me.resolve())
+            for ed in exp_dirs:
+                try:
+                    idx = manifest_exp_dirs.index(ed.resolve())
+                except ValueError:
+                    idx = -1
+                manifest_indices.append(idx)
+
+            if -1 in manifest_indices:
+                # At least one segment isn't in the manifest — fall back to
+                # plain --segments behavior (legacy default overlap)
+                print(f"[WARN] --segments: some paths not in manifest at "
+                      f"{auto_session}/segments.json — using default overlap "
+                      f"(={args.overlap_frames}). Pair frames may be wrong.")
+            else:
+                # Resolve session_overlap_per_seg in the order of passed segments.
+                # We need entry [j] in our local list to map to the manifest
+                # entry that describes the overlap of segment manifest_indices[j]
+                # with manifest_indices[j-1].
+                #
+                # Plan E stores overlap_per_segment[k] = overlap between
+                # manifest segment k and segment k-1.
+                if full_overlap_per_seg is not None:
+                    session_overlap_per_seg = [
+                        int(full_overlap_per_seg[mi]) if mi < len(full_overlap_per_seg)
+                        else (int(full_session_overlap) if full_session_overlap else args.overlap_frames)
+                        for mi in manifest_indices
+                    ]
+                if full_session_overlap is not None:
+                    session_overlap = int(full_session_overlap)
+                print(f"[INFO] --segments: auto-detected manifest at "
+                      f"{auto_session}/segments.json")
+                print(f"       manifest indices for passed segments: {manifest_indices}")
+                if session_overlap_per_seg is not None:
+                    print(f"       overlap_per_segment (mapped): "
+                          f"{session_overlap_per_seg}")
+                elif session_overlap is not None:
+                    print(f"       overlap_frames: {session_overlap}")
+        elif len(candidate_sessions) > 1:
+            print(f"[WARN] --segments: multiple candidate session manifests "
+                  f"found ({len(candidate_sessions)}), skipping auto-detect. "
+                  f"Use --session_dir for explicit selection.")
 
     else:
         print("[ERROR] Specify --session_dir or --segments")
@@ -840,11 +1024,45 @@ def main():
     # pairwise_scales[(i,j)] = scale to apply to seg_j to match seg_i's size
     pairwise_scales = {}
 
+    # Validate --known_loops indices against N
+    invalid = [(i, j) for (i, j) in known_loops if i >= N or j >= N]
+    if invalid:
+        print(f"[ERROR] --known_loops references segments outside [0, {N-1}]: "
+              f"{invalid}")
+        sys.exit(1)
+
+    # Pair-topology summary (helps verify --known_loops parsed correctly)
+    if known_loops:
+        n_speculative_skipped = sum(
+            1
+            for i in range(N)
+            for j in range(i + 1, N)
+            if (j != i + 1) and ((i, j) not in known_loops)
+        )
+        print(f"  Topology: chain + known loops {sorted(known_loops)}  "
+              f"(skipping {n_speculative_skipped} speculative pair(s))")
+
     # Add edges: consecutive pairs are "odometry" edges, others are "loop closure"
     for i in range(N):
         for j in range(i + 1, N):
             is_adjacent = (j == i + 1)
-            tag = "adjacent" if is_adjacent else "loop"
+            is_known_loop = (i, j) in known_loops
+            # If --known_loops was provided, skip any non-adjacent pair that
+            # the user did not explicitly mark as a real loop. This bypasses
+            # RANSAC entirely on pairs known to be physically unrelated
+            # (e.g. (1,3) in a 4-segment closed-loop trajectory where seg_1
+            # is outbound midway and seg_3 is the return endpoint — they
+            # share no physical overlap, RANSAC can only find false matches).
+            if known_loops and not is_adjacent and not is_known_loop:
+                print(f"  seg_{i} ↔ seg_{j} (skipped, not in --known_loops)")
+                continue
+
+            if is_adjacent:
+                tag = "adjacent"
+            elif is_known_loop:
+                tag = "known-loop"
+            else:
+                tag = "loop"
             print(f"  seg_{i} ↔ seg_{j} ({tag})...", end=" ")
 
             # Pose-based init for adjacent pairs only.
@@ -1005,9 +1223,16 @@ def main():
 
     # ── Step 3: Global optimization ──
     print(f"\n[3/4] Global pose graph optimization...")
+
+    # Pre-optimization edges snapshot (for diagnosing edge_prune behaviour)
+    n_before = len(pose_graph.edges)
+    n_loop_before = sum(1 for e in pose_graph.edges if e.uncertain)
+    print(f"  Before optimize: {n_before} edges ({n_loop_before} loop)")
+
     option = o3d.pipelines.registration.GlobalOptimizationOption(
         max_correspondence_distance=reg_voxel * 1.5,
-        edge_prune_threshold=0.25,
+        edge_prune_threshold=1e6,          # was 0.25 — disable line-process pruning
+        preference_loop_closure=5.0,       # was default 1.0 — boost loop edge weight
         reference_node=0)
 
     o3d.pipelines.registration.global_optimization(
@@ -1016,11 +1241,15 @@ def main():
         o3d.pipelines.registration.GlobalOptimizationConvergenceCriteria(),
         option)
 
+    # Post-optimization edges snapshot
+    n_after = len(pose_graph.edges)
+    n_loop_after = sum(1 for e in pose_graph.edges if e.uncertain)
+    print(f"  After optimize:  {n_after} edges ({n_loop_after} loop)")
+
     print("  Optimized poses:")
     for i, node in enumerate(pose_graph.nodes):
         t = node.pose[:3, 3]
         print(f"    seg_{i}: translation = [{t[0]:.3f}, {t[1]:.3f}, {t[2]:.3f}]")
-
     # ── Compute per-segment scale relative to seg_0 ──
     # Use shortest-path scale from pairwise estimates.
     # For each segment j, find the chain of edges back to seg_0 and multiply scales.
