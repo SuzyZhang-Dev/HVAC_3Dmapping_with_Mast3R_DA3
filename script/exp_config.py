@@ -25,24 +25,30 @@ DEFAULTS = {
 
     # Source strategy
     "input_source"            : "video",   # video / oakd
-    "depth_source"            : "stereo",     # da3 / stereo / fused
+    # Default changed 2026-05-20: fused = per-frame affine-fit of DA3 to
+    # stereo. Stereo alone is noisy and full of holes on metallic HVAC
+    # surfaces; DA3 alone has good shape but per-segment scale drifts.
+    # Fused gets DA3's smooth coverage + stereo's metric calibration.
+    # Requires fuse_stereo_da3.py to have been run on the segment first
+    # (creates depth_fused.npy per frame).
+    "depth_source"            : "fused",      # da3 / stereo / fused
 
     # Frame extraction
     "extract_fps"             : "2",
     "extract_max_frames"      : "50",
     "blur_threshold"          : "1.0",
-    "warmup_skip_frames"      : "2",   # drop first N frames (oakd stereo warmup); 0 to keep all
+    "warmup_skip_frames"      : "4",   # drop first N frames (oakd stereo warmup); 0 to keep all
 
     # MASt3R
     "mast3r_image_size"       : "512",
     "mast3r_optim_level"      : "refine+depth",
-    "mast3r_scenegraph"       : "swin-8", #swin-8 or swin-12
+    "mast3r_scenegraph"       : "swin-16", #swin-8 or swin-12
     "mast3r_lr1"              : "0.07",
     "mast3r_niter1"           : "300",
     "mast3r_lr2"              : "0.01",
     "mast3r_niter2"           : "300",
     "mast3r_min_conf_thr"     : "1.5",
-    "mast3r_shared_intrinsics": "false",
+    "mast3r_shared_intrinsics": "true",
     "mast3r_matching_conf_thr" : "0.0",
 
     # DA3

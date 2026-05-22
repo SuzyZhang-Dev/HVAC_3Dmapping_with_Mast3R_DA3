@@ -375,6 +375,71 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path,
     return T_init
 
 
+def compute_pca(pcd: o3d.geometry.PointCloud):
+    """
+    PCA on a point cloud.
+    Returns (centroid (3,), eigenvectors (3,3) columns sorted by descending eigenvalue).
+    Column 0 = pipe axis (longest direction), columns 1,2 = cross-section axes.
+
+    NOTE: used by _axis_align_candidates_legacy below. Not used in the current
+    gravity-aligned stereo-depth pipeline (which restricts candidates to yaw-only).
+    Kept here for reference / non-gravity-aligned scenes.
+    """
+    pts = np.asarray(pcd.points)
+    centroid = pts.mean(axis=0)
+    cov = np.cov(pts, rowvar=False)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    # eigh returns ascending order → reverse to descending
+    idx = eigvals.argsort()[::-1]
+    return centroid, eigvecs[:, idx], eigvals[idx]
+
+
+def _axis_align_candidates_legacy(source_down, target_down, voxel_size: float):
+    """
+    [Legacy] PCA + 8-candidate axis/flip/rotation initialisation.
+
+    Original approach before gravity alignment was added. Finds the dominant
+    3D axis of each cloud via PCA, then generates 8 candidates by combining:
+      - 2 source-axis directions (normal + flipped)
+      - 4 rotations around the target axis (0°, 90°, 180°, 270°)
+
+    Superseded by axis_align_candidates() in stitch_multiway.py, which
+    restricts to yaw-only (2 candidates) once both clouds are gravity-aligned.
+    Kept here for scenes without gravity alignment (e.g. single-RGB video).
+    """
+    import numpy as np
+    src_c, src_axes, _ = compute_pca(source_down)
+    tgt_c, tgt_axes, _ = compute_pca(target_down)
+    src_axis = src_axes[:, 0]
+    tgt_axis = tgt_axes[:, 0]
+    candidates = []
+    for flip_idx, src_ax in enumerate([src_axis, -src_axis]):
+        v = np.cross(src_ax, tgt_axis)
+        c = np.dot(src_ax, tgt_axis)
+        if np.linalg.norm(v) < 1e-6:
+            R_align = np.eye(3) if c > 0 else -np.eye(3) + 2 * np.outer(tgt_axis, tgt_axis)
+        else:
+            vx = np.array([[0, -v[2], v[1]],
+                           [v[2], 0, -v[0]],
+                           [-v[1], v[0], 0]])
+            R_align = np.eye(3) + vx + (vx @ vx) / (1.0 + c)
+        for rot_k in range(4):
+            angle = rot_k * np.pi / 2
+            cos_a, sin_a = np.cos(angle), np.sin(angle)
+            K = np.array([[0, -tgt_axis[2], tgt_axis[1]],
+                          [tgt_axis[2], 0, -tgt_axis[0]],
+                          [-tgt_axis[1], tgt_axis[0], 0]])
+            R_around = np.eye(3) + sin_a * K + (1 - cos_a) * (K @ K)
+            R_total = R_around @ R_align
+            t = tgt_c - R_total @ src_c
+            T = np.eye(4)
+            T[:3, :3] = R_total
+            T[:3, 3] = t
+            flip_tag = "flip" if flip_idx else "same"
+            candidates.append((f"pca_{flip_tag}_{rot_k*90}deg", T))
+    return candidates
+
+
 def preprocess_cloud(pcd: o3d.geometry.PointCloud, voxel_size: float):
     """Downsample and compute normals + FPFH features for registration."""
     pcd_down = pcd.voxel_down_sample(voxel_size)

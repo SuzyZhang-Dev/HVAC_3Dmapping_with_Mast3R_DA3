@@ -31,6 +31,38 @@ from exp_config import (load_config, get_paths, validate_config,
 from geometry_utils import project_sparse_to_depth
 
 
+# ─── Point-cloud generation knobs ────────────────────────────────────────────
+# Tunable parameters that control how many points survive per-frame filtering
+# and final post-processing. Lower thresholds / smaller voxels → denser cloud.
+# All values were previously hard-coded inside the projection loop.
+
+# Per-pixel depth validity range (metres).
+DEPTH_MIN              = 0.5     # was: depth > 0.5
+DEPTH_MAX              = 10.0    # was: depth < 10.0
+
+# 3×3 neighbourhood validity filter: keep pixel only if ≥50% of its
+# kernel-sized window is valid. Lower ratio = more points but more speckle.
+VALID_NEIGH_KERNEL     = 3       # uniform_filter size
+VALID_NEIGH_RATIO      = 0.5     # was: valid_ratio > 0.5
+
+# Reject near-black rectification border pixels (gray > threshold).
+BRIGHT_THRESHOLD       = 10      # was: gray > 10
+BRIGHT_ERODE_KERNEL    = 3       # 3×3 erosion to kill 1-px halo
+
+# DA3 / fused confidence gate. Lower → more pts, more noise.
+CONF_THRESHOLD         = 0.3     # was: conf > 0.3
+
+# Local median depth-outlier filter (per-frame).
+MEDIAN_FILTER_SIZE     = 7       # was: median_filter(size=7)
+MEDIAN_DEVIATION_RATIO = 0.3     # was: deviation > 0.3 (relative)
+
+# Final cloud post-processing.
+VOXEL_SIZE             = 0.02    # was: voxel_down_sample(voxel_size=0.02) — 2 cm
+SOR_NB_NEIGHBORS       = 20      # was: nb_neighbors=20
+SOR_STD_RATIO          = 3.0     # was: std_ratio=3.0
+# ─────────────────────────────────────────────────────────────────────────────
+
+
 def load_oakd_intrinsics(exp_dir):
     """Load OAK-D calibration. Returns dict with fx/fy/cx/cy/width/height or None."""
     for calib_path in [
@@ -406,9 +438,9 @@ def main():
 
         #valid = raw_valid & (depth > 0) & np.isfinite(depth)
         # test 02: add neighborhood valid filtering
-        valid = (depth > 0.5) & (depth < 10.0) & np.isfinite(depth)
-        valid_ratio = uniform_filter(valid.astype(np.float32), size=3)
-        valid = valid & (valid_ratio > 0.5)
+        valid = (depth > DEPTH_MIN) & (depth < DEPTH_MAX) & np.isfinite(depth)
+        valid_ratio = uniform_filter(valid.astype(np.float32), size=VALID_NEIGH_KERNEL)
+        valid = valid & (valid_ratio > VALID_NEIGH_RATIO)
 
         # Mask out near-black pixels (stereo rectification borders). These
         # have RGB≈0 so they produce visible black streaks in the cloud when
@@ -420,10 +452,11 @@ def main():
             if rgb_bgr.shape[:2] != (H, W):
                 rgb_bgr = cv2.resize(rgb_bgr, (W, H))
             gray = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2GRAY)
-            bright_mask = gray > 10
+            bright_mask = gray > BRIGHT_THRESHOLD
             # Erode once to kill 1-px halo around the black border
             bright_mask = cv2.erode(bright_mask.astype(np.uint8),
-                                    np.ones((3, 3), np.uint8), iterations=1).astype(bool)
+                                    np.ones((BRIGHT_ERODE_KERNEL, BRIGHT_ERODE_KERNEL),
+                                            np.uint8), iterations=1).astype(bool)
             valid = valid & bright_mask
 
         # Confidence filter (DA3 / fused only)
@@ -431,17 +464,17 @@ def main():
             conf = np.load(str(conf_files[i])).astype(np.float32)
             if conf.shape != (H, W):
                 conf = cv2.resize(conf, (W, H), interpolation=cv2.INTER_LINEAR)
-            valid = valid & (conf > 0.3)
+            valid = valid & (conf > CONF_THRESHOLD)
 
         # Depth outlier filter: fast C-level median_filter. Replace invalid
         # pixels with the global valid median so zeros don't drag local
         # median down (avoids edge erosion around holes).
         sentinel = float(np.median(depth[valid])) if valid.any() else 0.0
         depth_for_med = np.where(valid, depth, sentinel).astype(np.float32)
-        local_med = median_filter(depth_for_med, size=7, mode="reflect")
+        local_med = median_filter(depth_for_med, size=MEDIAN_FILTER_SIZE, mode="reflect")
 
         deviation = np.abs(depth - local_med) / np.clip(local_med, 1e-6, None)
-        outlier   = (local_med > 0) & (deviation > 0.3)
+        outlier   = (local_med > 0) & (deviation > MEDIAN_DEVIATION_RATIO)
         n_out = int(np.sum(outlier & valid))
         if n_out > 0:
             valid = valid & ~outlier
@@ -509,9 +542,10 @@ def main():
     # Post-filters disabled by default: both SOR and radius filter on 9M+
     # points take many minutes. Re-enable explicitly for small clouds, or
     # downsample first.
-    pcd = pcd.voxel_down_sample(voxel_size=0.02)   # 2 cm
+    pcd = pcd.voxel_down_sample(voxel_size=VOXEL_SIZE)
 
-    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=20, std_ratio=3.0)
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=SOR_NB_NEIGHBORS,
+                                            std_ratio=SOR_STD_RATIO)
     # pcd, _ = pcd.remove_radius_outlier(nb_points=5, radius=0.10)
 
     # Fast numpy PLY writer (open3d's write_point_cloud is slow for 9M+ pts)

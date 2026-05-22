@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """
-Issue 3-2: Save synced frames to Jetson storage
 Epic 3 - Camera Data Capture & Storage
 
 Directory layout (pipeline.md compatible):
@@ -9,9 +8,9 @@ Directory layout (pipeline.md compatible):
             config.txt                  ← capture parameters
             frames/
                 frame_000000/
-                    rgb.jpg             ← BGR, uint8  (feed to MASt3R / DA3)
+                    rgb.jpg             ← BGR, uint8
                     mono_left.jpg       ← grayscale, uint8
-                    mono_right.jpg      ← grayscale, uint8 (role TBC in Epic 4)
+                    mono_right.jpg      ← grayscale, uint8
                     depth_stereo.npy    ← uint16, millimetres (metric scale)
                     imu.json            ← IMU snapshot at save time
                 frame_000001/
@@ -24,9 +23,19 @@ Usage:
     --output          Base output directory     (default: /home/iml/duct_capture)
     --fps             OAK-D capture FPS         (default: 30)
     --save_fps        Frames saved per second   (default: 2)
-    --max_frames      Stop after N saved frames (default: 50)
+    --max_frames      Stop after N saved frames (default: 500)
     --delay           Countdown before capture  (default: 0)
     --gyro_threshold  Rotation threshold in deg (default: 5.0)
+    --uturn_threshold Window-sum threshold for U-turn detection (default: 110°)
+
+IMU events written to each frame's imu.json:
+    turn_event       — net rotation since last fire crossed TURN_THRESHOLD_DEG (45°)
+    uturn_event      — one of two paths fired:
+                         "window"      : trailing-UTURN_WINDOW_S sum ≥ uturn_threshold
+                         "dense_turns" : ≥DENSE_TURN_FIRE_COUNT turn_events in window
+                         "window+dense": both paths fired simultaneously
+                       segment_oakd.py reads uturn_event to force a segment cut (MASt3R can't track a 180° rotation through one segment).
+    static_block     — operator-driven static checkpoint (used by align_gravity)
 """
 
 import argparse
@@ -52,11 +61,23 @@ DEFAULT_SAVE_FPS       = 2       # frames written to disk per second
 DEFAULT_MAX_FRAMES     = 500      # max saved frames
 DEFAULT_DELAY          = 0       # countdown seconds before capture starts
 DEFAULT_GYRO_THRESHOLD  = 5.0    # degrees of rotation that triggers a save
-DEFAULT_UTURN_THRESHOLD = 150.0  # net rotation that flags a U-turn event (~180° turn)
+# DEFAULT_UTURN_THRESHOLD lowered 150 → 110 (2026-05-19): real-world U-turns integrated through the 5s window typically peak around 130°, not 180°
+# (operator can't pivot infinitely fast; window sometimes slides past part of the turn). Threshold of 110° catches actual U-turns down to ~120° physical rotation while still rejecting normal corridor turns (90° L-turns).
+DEFAULT_UTURN_THRESHOLD = 110.0  # net rotation that flags a U-turn event
 TURN_THRESHOLD_DEG      = 45.0   # net rotation that flags a regular turn (not a CLI arg)
 WRITER_QUEUE_SIZE       = 60     # buffer depth (~30s at save_fps=2)
 IMU_BUFFER_MAXLEN       = 500    # rolling IMU packet history
-UTURN_WINDOW_S          = 5.0    # sliding-window length for U-turn detection
+UTURN_WINDOW_S          = 10.0    # sliding-window length for U-turn detection, only count for total rotation in sliding window, no matter how quick it turns
+
+
+# Dense-turn fallback (2026-05-19): even if the windowed yaw sum doesn't
+# reach DEFAULT_UTURN_THRESHOLD (e.g. the turn was wobbly so the running sum
+# self-cancels somewhat, but the operator clearly turned around), the burst
+# of turn_event firings is itself a strong U-turn signal. Each turn_event
+# = ≥45° (TURN_THRESHOLD_DEG) of rotation since the last event. DENSE_TURN
+# events within UTURN_WINDOW_S = ≥3*45° = 135° of rotation → also fire
+# uturn_event. This catches U-turns that the window-sum heuristic misses.
+DENSE_TURN_FIRE_COUNT   = 3      # ≥ this many turn_event firings in UTURN_WINDOW_S → U-turn
 RGB_SIZE                = (1920, 1080)   # CAM_A output
 MONO_SIZE               = (640,  480)    # CAM_B / CAM_C native (OV7251)
 
@@ -145,6 +166,11 @@ class ImuState:
         # to slow accumulation across multiple L-turns (e.g. loop-shaped runs).
         self.uturn_window: collections.deque = collections.deque()
         self._last_gyro_ts_s: float | None = None
+        # Timestamps (seconds) of recent turn_event firings, kept trimmed to
+        # the UTURN_WINDOW_S sliding window. Used by the dense-turn fallback
+        # path to flag U-turns whose net rotation slipped past the window-sum
+        # threshold but still produced a burst of turn_events.
+        self.turn_event_times: collections.deque = collections.deque()
 
     def reset_integrator(self):
         with self.lock:
@@ -153,6 +179,22 @@ class ImuState:
     def reset_turn(self):
         with self.lock:
             self.turn_accum_deg = {"x": 0.0, "y": 0.0, "z": 0.0}
+
+    def record_turn_event(self, ts_s: float):
+        """Log a turn_event firing at ts_s and trim the window."""
+        with self.lock:
+            self.turn_event_times.append(ts_s)
+            cutoff = ts_s - UTURN_WINDOW_S
+            while self.turn_event_times and self.turn_event_times[0] < cutoff:
+                self.turn_event_times.popleft()
+
+    def dense_turn_count(self, ts_s: float) -> int:
+        """Number of turn_events within the trailing UTURN_WINDOW_S seconds."""
+        with self.lock:
+            cutoff = ts_s - UTURN_WINDOW_S
+            while self.turn_event_times and self.turn_event_times[0] < cutoff:
+                self.turn_event_times.popleft()
+            return len(self.turn_event_times)
 
     def _uturn_window_sum(self) -> dict:
         return {
@@ -548,7 +590,15 @@ def create_exp_dir(base: Path, args) -> Path:
         f.write(f"capture_fps        : {args.fps}\n")
         f.write(f"extract_fps        : {args.save_fps}\n")
         f.write(f"extract_max_frames : {args.max_frames}\n")
-        f.write(f"depth_source       : stereo\n")
+        # Default depth_source flipped 2026-05-20: stereo → fused.
+        # Stereo alone is noisy / hole-y on metal HVAC surfaces; DA3 alone
+        # has per-segment scale drift. "fused" runs fuse_stereo_da3.py to
+        # per-frame affine-fit DA3 → stereo, producing depth_fused.npy with
+        # DA3 coverage + stereo metric calibration. Pipeline order:
+        #   capture → extract_poses_mast3r → fuse_stereo_da3 → back_projection
+        # Override at processing time by editing config.txt before
+        # back_projection.py if you want raw stereo / DA3 instead.
+        f.write(f"depth_source       : fused\n")
         f.write(f"scene_type         : \n")
         f.write(f"lighting           : \n")
         f.write(f"da3_model          : DA3-LARGE\n")
@@ -690,14 +740,45 @@ def run(args):
 
             # ── Collect IMU snapshot before resetting integrators ─────────────
             turn_event  = imu_state.max_turn_deg()  >= TURN_THRESHOLD_DEG
-            uturn_event = imu_state.max_uturn_deg() >= uturn_thresh_deg
+
+            # U-turn detection: TWO independent triggers, either fires uturn_event.
+            #
+            # Path 1 — window-sum: net rotation in the trailing UTURN_WINDOW_S
+            #   crosses uturn_thresh_deg (110° default). Catches sharp, sustained
+            #   180°-ish turns.
+            # Path 2 — dense turn_events: ≥DENSE_TURN_FIRE_COUNT regular turn_events
+            #   fired within the same window. Each turn_event = ≥45° of rotation,
+            #   so 3 in a row = ≥135° regardless of how the running sum aggregates.
+            #   Catches wobbly U-turns where the window-sum partially cancels itself
+            #   but the operator clearly turned around.
+            #
+            # Before 2026-05-19 only Path 1 existed with a 150° threshold, which
+            # missed ~130° real-world U-turns and left U-turn segments stuck in
+            # one MASt3R block — causing irreparable 7-8m pose jumps downstream.
+            ts_s = left_ts / 1000.0
+            if turn_event:
+                imu_state.record_turn_event(ts_s)
+            dense_turns = imu_state.dense_turn_count(ts_s)
+
+            window_uturn = imu_state.max_uturn_deg() >= uturn_thresh_deg
+            dense_uturn  = dense_turns >= DENSE_TURN_FIRE_COUNT
+            uturn_event  = window_uturn or dense_uturn
+            uturn_trigger = (
+                "window+dense" if (window_uturn and dense_uturn) else
+                "window"       if window_uturn else
+                "dense_turns"  if dense_uturn else
+                None
+            )
+
             accel, gyro, gyro_accum, turn_accum, uturn_window = imu_state.snapshot(left_ts)
             imu_state.reset_integrator()
             if turn_event:
                 imu_state.reset_turn()
             if uturn_event:
                 print(f"[capture] U-TURN detected at frame_{saved_count:06d}  "
-                      f"window_rot={max(abs(v) for v in uturn_window.values()):.1f} deg "
+                      f"trigger={uturn_trigger}  "
+                      f"window_rot={max(abs(v) for v in uturn_window.values()):.1f}° "
+                      f"dense_turns={dense_turns}/{DENSE_TURN_FIRE_COUNT}  "
                       f"over {UTURN_WINDOW_S:.1f}s")
 
             # Capture motion-state at the moment of save for frame-level tagging.
@@ -716,6 +797,12 @@ def run(args):
                 "motion_trigger":        motion_trigger,
                 "turn_event":            turn_event,
                 "uturn_event":           uturn_event,
+                # Diagnostic detail for downstream segment_oakd / debugging:
+                # which detector fired (window-sum, dense-turn-count, or both)
+                # and how many turn_events are currently in the dense window.
+                "uturn_trigger":         uturn_trigger,
+                "dense_turn_count":      dense_turns,
+                "dense_turn_fire_count": DENSE_TURN_FIRE_COUNT,
                 "motion_state":          motion_label,
                 "static_block":          is_static_block,
                 "static_block_id":       static_block_id if is_static_block else None,
@@ -845,7 +932,13 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--uturn_threshold", type=float, default=DEFAULT_UTURN_THRESHOLD,
-        help=f"Net rotation in degrees that flags a U-turn event in imu.json (default: {DEFAULT_UTURN_THRESHOLD})"
+        help=(f"Window-sum threshold (degrees) that flags a U-turn event in "
+              f"imu.json. Real-world U-turns typically integrate to ~120-150° "
+              f"in the trailing UTURN_WINDOW_S=8s window; default {DEFAULT_UTURN_THRESHOLD}° "
+              f"catches them while still rejecting 90° L-turns. The dense-"
+              f"turn fallback ({DENSE_TURN_FIRE_COUNT}+ turn_events in the same "
+              f"window) provides a second trigger for wobbly turns whose "
+              f"window-sum partially cancels itself.")
     )
     args = parser.parse_args()
 
