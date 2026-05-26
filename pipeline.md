@@ -63,7 +63,7 @@ data/sessions/session_<timestamp>/
   seg_000/exp_NNN/                    ← standard exp structure (hardlinked frames)
   seg_001/exp_NNN/
   ...
-  merged_pointcloud.ply               ← stitch_pointclouds output
+  merged_pointcloud.ply               ← stitch_pointclouds_video output
   merged_multiway.ply                 ← stitch_multiway output
   multiway_poses.npy, multiway_edges.json
 ```
@@ -352,14 +352,14 @@ python script/back_projection.py --exp_dir <EXP> --no_viewer \
 
 Two stitchers depending on the trajectory shape.
 
-## D1 — Sequential (`stitch_pointclouds.py`)
+## D1 — Sequential (`stitch_pointclouds_video.py`)
 
 For one-way sweeps where adjacent segments overlap on the tail/head only.
 
 ```bash
 conda activate mast3r
 
-python script/stitch_pointclouds.py \
+python script/stitch_pointclouds_video.py \
   --session_dir data/sessions/session_<timestamp> \
   --voxel_size 0.05
 ```
@@ -407,7 +407,7 @@ Adjacent pairs use `poses_metric.npy` (preferred) → `poses_aligned.npy` → `p
 | C4f | `fuse_stereo_da3.py` | mast3r | B (fused) | `depth_fused.npy`, `fusion_report.json` |
 | C5 | `back_projection.py` (`--use_aligned` for B) | mast3r | A+B | `dense_pointcloud.ply`, `poses_metric.npy` |
 | C5* | `back_projection.py --per_frame` / `--tsdf` | mast3r | A+B | `slices/`, `dense_mesh.ply` |
-| D1 | `stitch_pointclouds.py` | mast3r | A+B | `merged_pointcloud.ply` |
+| D1 | `stitch_pointclouds_video.py` | mast3r | A+B | `merged_pointcloud.ply` |
 | D2 | `stitch_multiway.py` | mast3r | A+B | `merged_multiway.ply` |
 
 ---

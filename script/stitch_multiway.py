@@ -4,7 +4,7 @@ stitch_multiway.py
 ------------------
 Stitch multiple segment point clouds using Open3D multiway registration.
 
-Unlike stitch_pointclouds.py (sequential chain), this script:
+Unlike stitch_pointclouds_video.py (sequential chain, video-source alternative), this script:
   - Does NOT assume forward-only motion or tail↔head overlap
   - Tries ALL pairs (N×N), so it handles turnarounds, loops, revisits
   - Builds a pose graph with loop closure constraints
@@ -46,7 +46,6 @@ def load_segment_cloud(exp_dir: Path) -> o3d.geometry.PointCloud:
     print(f"  Loaded {len(pcd.points):,} pts from {exp_dir.name}")
     return pcd
 
-
 def preprocess(pcd: o3d.geometry.PointCloud, voxel_size: float):
     """Downsample → estimate normals → compute FPFH."""
     down = pcd.voxel_down_sample(voxel_size)
@@ -56,7 +55,6 @@ def preprocess(pcd: o3d.geometry.PointCloud, voxel_size: float):
     # fast point feature rely on neighbor normal's relative angles
     fpfh = o3d.pipelines.registration.compute_fpfh_feature(down, o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 5, max_nn=100))
     return down, fpfh
-
 
 def umeyama_alignment(src_pts: np.ndarray, tgt_pts: np.ndarray):
     """
@@ -92,50 +90,60 @@ def umeyama_alignment(src_pts: np.ndarray, tgt_pts: np.ndarray):
     T[:3, :3] = scale * R
     T[:3, 3] = t
     return scale, T
-def estimate_scale_from_correspondences(source, target, init_transform, voxel_size):
+
+def projected_frame_indices(exp_dir: Path) -> list[int]:
+    """Return the list of frame indices that were back-projected for this segment.
+
+    Reads projected_frames.json if available (written by back_projection.py).
+    Falls back to scanning the frames/ directory when the JSON is absent.
     """
-    Useless in stereo depth pipeline. 
-    After coarse rigid alignment, find NN correspondences and run Umeyama to recover the scale factor between source and target.
-    Returns scale (float). Falls back to 1.0 on failure.
+    manifest = exp_dir / "final_output" / "projected_frames.json"
+    if manifest.exists():
+        with open(manifest) as f:
+            return json.load(f)
+    # Fallback: list frame directories (ignores skipped frames)
+    frames_dir = exp_dir / "frames"
+    if not frames_dir.exists():
+        return []
+    dirs = sorted(
+        d for d in frames_dir.iterdir()
+        if d.is_dir() and d.name.startswith("frame_"))
+    return [int(d.name.split("_")[1]) for d in dirs]
+
+def _remap_manifest_arrays(manifest: dict, manifest_indices: list, fallback_overlap: int):
+    """Remap per-segment manifest arrays to local exp_dirs index space.
+
+    manifest_indices[local_j] = k means local segment j corresponds to
+    manifest segment k. Handles skipped segments and missing fields.
+
+    Returns:
+        session_overlap      (int | None)  — global default overlap frames
+        overlap_per_seg      (list[int] | None)
+        uturn_cut_per_seg    (list[bool] | None)
     """
-    src_pts = np.asarray(source.points)
-    tgt_pts = np.asarray(target.points)
-    if len(src_pts) < 30 or len(tgt_pts) < 30:
-        return 1.0
+    full_session_overlap   = manifest.get("overlap_frames")
+    full_overlap_per_seg   = manifest.get("overlap_per_segment")
+    full_uturn_cut_per_seg = manifest.get("uturn_cut_per_segment")
 
-    # Apply coarse transform to source
-    src_h = np.hstack([src_pts, np.ones((len(src_pts), 1))])
-    src_aligned = (init_transform @ src_h.T)[:3].T
+    session_overlap = int(full_session_overlap) if full_session_overlap is not None else None
 
-    # NN correspondences
-    tgt_tree = o3d.geometry.KDTreeFlann(target)
-    dists = []
-    pairs_src = []  # indices into src_pts (original space)
-    pairs_tgt = []  # indices into tgt_pts
-    for k, pt in enumerate(src_aligned):
-        [_, idx, d2] = tgt_tree.search_knn_vector_3d(pt, 1)
-        dists.append(d2[0] ** 0.5)
-        pairs_src.append(k)
-        pairs_tgt.append(idx[0])
+    overlap_per_seg = None
+    if full_overlap_per_seg is not None:
+        overlap_per_seg = [
+            int(full_overlap_per_seg[mi]) if mi < len(full_overlap_per_seg)
+            else (int(full_session_overlap) if full_session_overlap is not None else fallback_overlap)
+            for mi in manifest_indices
+        ]
 
-    dists = np.array(dists)
-    median_d = np.median(dists)
-    inlier_mask = dists < max(median_d * 3.0, voxel_size * 5.0)
+    uturn_cut_per_seg = None
+    if full_uturn_cut_per_seg is not None:
+        uturn_cut_per_seg = [
+            bool(full_uturn_cut_per_seg[mi]) if mi < len(full_uturn_cut_per_seg)
+            else False
+            for mi in manifest_indices
+        ]
 
-    src_inlier = src_pts[np.array(pairs_src)[inlier_mask]]
-    tgt_inlier = tgt_pts[np.array(pairs_tgt)[inlier_mask]]
-
-    if len(src_inlier) < 30:
-        return 1.0
-
-    scale, _ = umeyama_alignment(src_inlier, tgt_inlier)
-
-    # Sanity: scale should be in [0.3, 3.0]
-    if scale < 0.3 or scale > 3.0:
-        print(f"      [WARN] Umeyama scale {scale:.3f} extreme, using 1.0")
-        return 1.0
-
-    return scale
+    return session_overlap, overlap_per_seg, uturn_cut_per_seg
 
 
 def _load_all_poses(exp_dir: Path):
@@ -149,7 +157,6 @@ def _load_all_poses(exp_dir: Path):
             return np.load(str(candidate))
     return None
 
-
 def _load_slice_cloud(slices_dir: Path, frame_indices) -> o3d.geometry.PointCloud:
     cloud = o3d.geometry.PointCloud()
     for idx in sorted(int(i) for i in frame_indices):
@@ -157,7 +164,6 @@ def _load_slice_cloud(slices_dir: Path, frame_indices) -> o3d.geometry.PointClou
         if p.exists():
             cloud += o3d.io.read_point_cloud(str(p))
     return cloud
-
 
 def _load_poses_for_indices(exp_dir: Path, indices: list):
     # Load camera poses for given frame indices. Returns array or None. Prefers metric > aligned > poses.
@@ -175,6 +181,24 @@ def _load_poses_for_indices(exp_dir: Path, indices: list):
     if not valid:
         return None
     return np.array([poses[idx] for idx in valid])
+
+def yaw_rotation_from(R: np.ndarray) -> np.ndarray:
+    """from any rotation matrix extract yaw angle, return pure yaw 3x3 rotation matrix (around Z axis)."""
+    yaw = float(np.arctan2(R[1, 0], R[0, 0]))
+    cy, sy = np.cos(yaw), np.sin(yaw)
+    return np.array([[cy, -sy, 0.0],
+                     [sy,  cy, 0.0],
+                     [0.0, 0.0, 1.0]])
+
+
+def project_to_yaw_T(R: np.ndarray, src_c: np.ndarray, tgt_c: np.ndarray) -> np.ndarray:
+    """from any rotation matrix extract yaw angle, return pure yaw 3x3 rotation matrix (around Z axis) with center align, return 4x4 T."""
+    R_yaw = yaw_rotation_from(R)
+    T = np.eye(4)
+    T[:3, :3] = R_yaw
+    T[:3, 3]  = tgt_c - R_yaw @ src_c
+    return T
+
 
 # —————— Pose_init trace, there are overlap frames over segments
 def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path, tail_indices: list, head_indices: list):
@@ -218,11 +242,7 @@ def compute_pose_based_init(seg_i_dir: Path, seg_j_dir: Path, tail_indices: list
     # Both segments are gravity-aligned, which means Z-axis is upward. yaw = rotation around Z, pitch = rotation around Y, roll = rotation around X   
     # The relative rotation between gravity-aligned worlds can ONLY be a yaw (rotation around Z), we assume in common capturing camera with stay in still Z-axis.
     # Any non-yaw component in R_avg is per-segment gravity-estimation residual, Project to pure yaw.
-    yaw = float(np.arctan2(R_avg[1, 0], R_avg[0, 0]))
-    cy, sy = np.cos(yaw), np.sin(yaw)
-    R_yaw = np.array([[cy, -sy, 0.0],
-                      [sy,  cy, 0.0],
-                      [0.0, 0.0, 1.0]])
+    R_yaw = yaw_rotation_from(R_avg)
 
     # Diagnostic: how much non-yaw rotation we discarded idlely it should near 0, if the residual angle is too large, it means the gravity alignment is wrong
     # use identity matrix to simplified, .T means inverse
@@ -350,29 +370,37 @@ def pca_based_yaw_candidates(source_down, target_down, voxel_size: float):
     tgt_center = tgt_pts.mean(axis=0)
 
     # 2D PCA in the XY plane: dominant eigenvector = horizontal corridor direction
-    src_xy = src_pts[:, :2] - src_center[:2]
+    # covariance matrix,determine how points scarttered in XY Plane
+    src_xy = src_pts[:, :2] - src_center[:2] #shape (N,2)
     tgt_xy = tgt_pts[:, :2] - tgt_center[:2]
-    _, src_eigvecs2 = np.linalg.eigh(np.cov(src_xy, rowvar=False))
+    # eigh output: eigenvalues and eigenvectors in ascending order
+    # x-axis: hallway or duct length, larger variance; y-axis: width, smaller variance
+    # so here gives out in acending order is width -> length (usually shoot at hallway the length will have a large variance)
+    _, src_eigvecs2 = np.linalg.eigh(np.cov(src_xy, rowvar=False)) 
     _, tgt_eigvecs2 = np.linalg.eigh(np.cov(tgt_xy, rowvar=False))
-    src_dir2 = src_eigvecs2[:, -1]   # 2D unit vector of largest XY variance
+    src_dir2 = src_eigvecs2[:, -1]   # principle vector of largest XY variance(extension direction)
     tgt_dir2 = tgt_eigvecs2[:, -1]
-
-    print(f"PCA(XY): src_dir=[{src_dir2[0]:+.2f},{src_dir2[1]:+.2f}] "
-          f"tgt_dir=[{tgt_dir2[0]:+.2f},{tgt_dir2[1]:+.2f}]")
+    # example result: PCA(XY): src_dir=[+0.23,+0.97] tgt_dir=[+0.49,+0.87]
+    # means extension of two pointclouds has different angle, need to calculate yaw 
+    # src_dir = [+0.23, +0.97]  → arctan2(0.97, 0.23) ≈ 76°  (angle with x-axis)
+    # tgt_dir = [+0.49, +0.87]  → arctan2(0.87, 0.49) ≈ 60°  
 
     yaw_align = float(np.arctan2(tgt_dir2[1], tgt_dir2[0]) - np.arctan2(src_dir2[1], src_dir2[0]))
+
+    print(f"PCA(XY): src_dir=[{src_dir2[0]:+.2f},{src_dir2[1]:+.2f}] "
+          f"tgt_dir=[{tgt_dir2[0]:+.2f},{tgt_dir2[1]:+.2f}]"
+          f"yaw needed : {np.rad2deg(yaw_align):.2f}°")
 
     candidates = []
     for flip_idx, extra_180 in enumerate([0.0, np.pi]):
         yaw = yaw_align + extra_180
+        # give 2 paris of candidate: 
+        # yaw same:flip_idx =0, extra_180 = 0, target dir the same as source dir; yaw flip flip_idx =1, extra_180=180 (uturn)
         cy, sy = np.cos(yaw), np.sin(yaw)
         R_total = np.array([[cy, -sy, 0.0],
                             [sy,  cy, 0.0],
                             [0.0, 0.0, 1.0]])
-        t = tgt_c - R_total @ src_c
-        T = np.eye(4)
-        T[:3, :3] = R_total
-        T[:3, 3]  = t
+        T = project_to_yaw_T(R_total, src_center, tgt_center)
         flip_tag = "flip" if flip_idx else "same"
         candidates.append((f"yaw_{flip_tag}", T))
 
@@ -397,8 +425,7 @@ def pairwise_registration(source_down, target_down,
 
     When pose_init is provided (adjacent segments with MASt3R poses):
       - Bypass PCA/FPFH competition entirely.
-      - Run ICP directly from pose_init with a generous correspondence
-        distance (pipe overlap is a small fraction of the full cloud,
+      - Run ICP directly from pose_init with a generous correspondence distance (pipe overlap is a small fraction of the full cloud,
         so fitness on the full cloud will be low regardless of correctness).
       - Trust the camera trajectory over geometric voting.
 
@@ -407,22 +434,16 @@ def pairwise_registration(source_down, target_down,
       2. FPFH + RANSAC
       → pick best by ICP fitness.
 
-    Returns (transformation, information_matrix, scale, success).
+    Returns (transformation, information_matrix, success).
     """
+    # 1.5 is recommended distance for ICP from Open3D documentation
     dist_fine = voxel_size * 1.5
+    uturn_180_init_T: np.ndarray | None = None
 
-    source_down.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
-    target_down.estimate_normals(
-        o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+    source_down.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
+    target_down.estimate_normals(o3d.geometry.KDTreeSearchParamHybrid(radius=voxel_size * 2, max_nn=30))
 
     # ── Pose-based fast path (adjacent segments with overlap) ────────────────
-    # pose_init from pose-composition averaging is well-conditioned even when
-    # overlap cameras cluster, because it uses orientation per frame. We refine
-    # with ICP at a tight correspondence distance and accept it only if the
-    # move is small (true refinement, not relocation). Geometric competition
-    # is unsafe for hallway scenes — FPFH/PCA can match wrong walls between
-    # similar-looking corridors and ICP fitness is blind to physical correctness.
     if pose_init is not None:
         T_rigid, diag_scale, t_spread, R_spread_deg, non_yaw_deg = pose_init
         print(f"\n      pose_based: composition-mean of overlap frames + yaw projection")
@@ -430,13 +451,6 @@ def pairwise_registration(source_down, target_down,
               f"R_spread={R_spread_deg:.2f}°  non_yaw_discarded={non_yaw_deg:.2f}°  "
               f"Umeyama_diag={diag_scale:.3f}")
 
-        # Plan F: refine pose-init by ICP on the geometric-overlap region
-        # only. ICP on full hallway clouds is unreliable (snaps to wrong
-        # walls), but on the small region where both segments observed the
-        # same physical space — discovered automatically by camera-position
-        # proximity after applying T_rigid — ICP gives a yaw-accurate
-        # refinement. Falls back silently to pose-init if per-frame slices
-        # don't exist or the refinement looks implausible.
         best_T   = T_rigid
         label    = "pose_based"
         if (enable_local_icp
@@ -462,10 +476,10 @@ def pairwise_registration(source_down, target_down,
         elif enable_local_icp:
             print(f"      local-ICP unavailable: caller did not pass exp_dirs/poses")
 
-        info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-            source_down, target_down, dist_fine, best_T)
-        print(f"      Winner: [{label}]  scale=1.000")
-        return best_T, info, 1.0, True
+        # output: 6*6 information matrix, is a inverse of covariance matrix, gives the confidance of edge.
+        info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(source_down, target_down, dist_fine, best_T)
+        print(f"      Winner: [{label}]")
+        return best_T, info, True
 
     # ── Slow path: geometric competition (no pose data, e.g. loop closures) ──
     print(f"\n      ", end="")
@@ -477,14 +491,17 @@ def pairwise_registration(source_down, target_down,
     all_candidates.extend(pca_candidates)
 
     # Strategy 2: FPFH + RANSAC (general, may fail on symmetric geometry)
+    # by open3d default the distance threshold is 1.5 times voxel size.
     dist_coarse = voxel_size * 2.0
     ransac = o3d.pipelines.registration.registration_ransac_based_on_feature_matching(
         source_down, target_down, source_fpfh, target_fpfh,
+        # mutual filter: whether we use mutual nearest neighbor pairs, must be mutual nearest point.
         mutual_filter=True,
         max_correspondence_distance=dist_coarse,
         estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(False),
         ransac_n=3,
         checkers=[
+            # distance between point pairs should be less than 0.9 ~ 1/0.9, 10% difference 
             o3d.pipelines.registration.CorrespondenceCheckerBasedOnEdgeLength(0.9),
             o3d.pipelines.registration.CorrespondenceCheckerBasedOnDistance(dist_coarse),
         ],
@@ -492,89 +509,34 @@ def pairwise_registration(source_down, target_down,
     )
     print(f"      RANSAC fitness={ransac.fitness:.3f}")
     if ransac.fitness >= 0.05:
-        # Project RANSAC's R to yaw-only and re-solve t from cloud centroids
-        # before ICP refinement. RANSAC on FPFH features can return any 6-DOF
-        # transform; without this projection it competes by reintroducing the
-        # very flips/tilts we just stripped from the PCA candidates.
         R_r = ransac.transformation[:3, :3]
-        yaw_r = float(np.arctan2(R_r[1, 0], R_r[0, 0]))
-        cyR, syR = np.cos(yaw_r), np.sin(yaw_r)
-        R_yaw_r = np.array([[cyR, -syR, 0.0],
-                            [syR,  cyR, 0.0],
-                            [0.0,  0.0, 1.0]])
         src_c_full = np.asarray(source_down.points).mean(axis=0)
         tgt_c_full = np.asarray(target_down.points).mean(axis=0)
-        T_fpfh = np.eye(4)
-        T_fpfh[:3, :3] = R_yaw_r
-        T_fpfh[:3, 3]  = tgt_c_full - R_yaw_r @ src_c_full
+        T_fpfh = project_to_yaw_T(R_r, src_c_full, tgt_c_full)
         all_candidates.append(("fpfh", T_fpfh))
 
     # ── U-turn override: force ENDPOINT-anchored 180° init ────────────────
-    # For uturn-cut adjacent pairs, the physical relative rotation between
-    # the two segments' MASt3R worlds is exactly 180° (the operator U-turned)
-    # AND there's a known anchor point: source seg's first frame and target
-    # seg's last frame are the SAME physical camera position (the U-turn
-    # corner), differing only by the 180° yaw flip.
-    #
-    # The simpler centroid-aligned 180° init fails when either segment
-    # contains internal turns (e.g. seg traverses corridor → T-junction →
-    # vertical hallway). Centroid is at the GEOMETRIC center of the segment's
-    # cloud, which can be far from the U-turn pivot. The endpoint-anchored
-    # init uses the actual physical pivot:
-    #     camera_b (seg_j first frame, post-U-turn at corner)
-    #          ⇔  camera_a (seg_i last frame, pre-U-turn at corner)
-    #          via 180° world-Z rotation
-    # which gives correct corridor overlap rather than centroid-on-centroid.
-    uturn_180_init_T: np.ndarray | None = None
     if force_yaw_flip:
-        # Always-available fallback: 180° + centroid alignment.
-        src_c = np.asarray(source_down.points).mean(axis=0)
-        tgt_c = np.asarray(target_down.points).mean(axis=0)
+        # Endpoint anchoring: line up seg_j's first frame at the same physical position as seg_i's last frame, rotated 180° about gravity.
         R_180_3 = np.array([[-1.0,  0.0, 0.0],
                             [ 0.0, -1.0, 0.0],
                             [ 0.0,  0.0, 1.0]])
-        t_centroid = tgt_c - R_180_3 @ src_c
-        T_centroid = np.eye(4)
-        T_centroid[:3, :3] = R_180_3
-        T_centroid[:3, 3]  = t_centroid
-
-        # Endpoint-anchored init if we have per-segment poses. T_ji such that:
-        #   T_ji @ camera_b_in_seg_j ≈ camera_b_expressed_in_seg_i
-        # where camera_b_in_seg_i has the same TRANSLATION as camera_a_in_seg_i
-        # (they're at the same physical L-corner) and rotation rotated 180°
-        # around world-Z (gravity-aligned).
-        init_label = "uturn_180_centroid"
-        if (source_poses_full is not None
-            and target_poses_full is not None
-            and len(source_poses_full) > 0
-            and len(target_poses_full) > 0):
-            # Endpoint anchoring: line up seg_j's first frame at the same
-            # physical position as seg_i's last frame, rotated 180° about
-            # gravity. (Earlier we tried skipping forward to the first
-            # CAPTURING frame, but MASt3R already smooths STABILIZING
-            # frames enough that the skip didn't help.)
-            M_a = np.array(target_poses_full[-1])   # seg_i's last frame pose
-            M_b = np.array(source_poses_full[0])    # seg_j's first frame pose
-            cam_b_in_seg_i = np.eye(4)
-            cam_b_in_seg_i[:3, :3] = R_180_3 @ M_a[:3, :3]
-            cam_b_in_seg_i[:3, 3]  = M_a[:3, 3]     # same physical position as M_a
-            T_endpoint = cam_b_in_seg_i @ np.linalg.inv(M_b)
-            uturn_180_init_T = T_endpoint
-            init_label = "uturn_180_endpoint"
-            print(f"      [uturn-cut] using ENDPOINT-anchored 180° init  "
-                  f"(target last frame + R_z(180°) ⇔ source first frame)")
-        else:
-            uturn_180_init_T = T_centroid
-            print(f"      [uturn-cut] no segment poses available, using "
-                  f"CENTROID 180° init (less accurate for segs with internal turns)")
-
-        dropped = [lbl for (lbl, _) in all_candidates]
-        all_candidates = [(init_label, uturn_180_init_T)]
+        M_a = np.array(target_poses_full[-1])   # seg_i's last frame pose
+        M_b = np.array(source_poses_full[0])    # seg_j's first frame pose
+        cam_b_in_seg_i = np.eye(4)
+        cam_b_in_seg_i[:3, :3] = R_180_3 @ M_a[:3, :3]
+        cam_b_in_seg_i[:3, 3]  = M_a[:3, 3]     # similar physical position as M_a
+        uturn_180_init_T = cam_b_in_seg_i @ np.linalg.inv(M_b)
+        print(f"      [uturn-cut] using ENDPOINT-anchored 180° init  "
+              f"(target last frame + R_z(180°) ⇔ source first frame)")
+        dropped = [label for (label, _) in all_candidates]
+        all_candidates = [("uturn_180_endpoint", uturn_180_init_T)]
         print(f"      [uturn-cut] dropped candidates: {dropped}")
 
     best_fitness = -1
     best_T = None
     best_label = None
+    # Root Mean Square Error (inlier_rmse) is the square root of the mean of the squared distances between corresponding points. The smaller the better. Unit is meter.
     best_rmse_init = float("inf")
     top3 = []
 
@@ -602,32 +564,18 @@ def pairwise_registration(source_down, target_down,
 
     if best_fitness < fitness_threshold:
         print(f"      Best fitness {best_fitness:.3f} < threshold {fitness_threshold}")
-        return None, None, 1.0, False
+        # registration failed
+        return None, None, False
 
-    # All clouds are metric (poses_metric.npy in back_projection); skip scale
-    # estimation and force scale=1.0. Umeyama on noisy NN correspondences only
-    # adds variance.
-    scale = 1.0
-
-    # Yaw-only projection: every cloud is already gravity-aligned, so the
-    # relative rotation between any pair must be a yaw (rotation around Z).
-    # ICP on full hallway clouds happily lands on a 6-DOF minimum that tilts
-    # one cloud relative to the other by a few degrees — geometrically
-    # plausible per ICP residual but physically forbidden by gravity. Strip
-    # the non-yaw component and re-solve t from cloud centroids.
     R_icp = best_T[:3, :3]
     t_icp = best_T[:3, 3]
-    yaw_loop = float(np.arctan2(R_icp[1, 0], R_icp[0, 0]))
-    cyL, syL = np.cos(yaw_loop), np.sin(yaw_loop)
-    R_yaw_loop = np.array([[cyL, -syL, 0.0],
-                           [syL,  cyL, 0.0],
-                           [0.0,  0.0, 1.0]])
+    R_yaw_loop = yaw_rotation_from(R_icp)
     R_residual_loop = R_yaw_loop.T @ R_icp
     non_yaw_loop_deg = float(np.rad2deg(np.arccos(np.clip(
         (np.trace(R_residual_loop) - 1) / 2, -1.0, 1.0))))
     if non_yaw_loop_deg > 10.0:
         print(f"      [Reject] Winner [{best_label}] discarded due to excessive non-yaw rotation ({non_yaw_loop_deg:.2f}°)")
-        return None, None, 1.0, False
+        return None, None, False
 
     src_centroid = np.asarray(source_down.points).mean(axis=0)
     tgt_centroid = np.asarray(target_down.points).mean(axis=0)
@@ -641,24 +589,15 @@ def pairwise_registration(source_down, target_down,
     best_T[:3, :3] = R_yaw_loop
     best_T[:3, 3]  = t_final
 
-    print(f"      Winner: [{best_label}] fitness={best_fitness:.3f} scale={scale:.3f}  "
+    print(f"      Winner: [{best_label}] fitness={best_fitness:.3f}  "
           f"non_yaw_discarded={non_yaw_loop_deg:.2f}°")
 
     # ─── Loop-ICP polish ─────────────────────────────────────────────────
-    # RANSAC+yaw projection gives a coarse T (RMSE typically 0.15-0.20m at
-    # reg_voxel=0.15). Without polish, info matrix is weak compared to
-    # adjacent edges (RMSE ~0.02m) and Open3D's line-process auto-prunes
-    # the loop edges in global_optimization regardless of
-    # edge_prune_threshold value. Polish at a tighter distance brings RMSE
-    # closer to adjacent-edge scale so the loop edges survive optimization.
-    #
-    # NOTE on fitness comparability: RANSAC's fitness was computed at
-    # dist=voxel_size*3.0=0.45m (line 635), polish runs at dist_fine=0.225m
-    # (half that). Fitness values are NOT directly comparable across
-    # different correspondence distances. We use RMSE for the accept
-    # decision instead (RMSE in metres, absolute, comparable).
-    polish_dist = dist_fine                       # 0.225m at reg_voxel=0.15
-    info_dist   = dist_fine * 0.5                 # 0.11m for tighter info
+    # RANSAC+yaw projection gives a coarse T (RMSE typically 0.15-0.20m at reg_voxel=0.15). Without polish, info matrix is weak compared to adjacent edges (RMSE ~0.02m) and Open3D's line-process auto-prunes
+    # the loop edges in global_optimization regardless of edge_prune_threshold value. Polish at a tighter distance brings RMSE closer to adjacent-edge scale so the loop edges survive optimization.
+
+    polish_dist = dist_fine                       # 0.225m at reg_voxel=0.15 *1.5
+    info_dist   = dist_fine * 0.5                 # 0.11m for tighter info 
     polished = False
     try:
         polish_result = o3d.pipelines.registration.registration_icp(
@@ -670,11 +609,7 @@ def pairwise_registration(source_down, target_down,
         T_polish = polish_result.transformation
         # Re-project to yaw-only (gravity-aligned constraint).
         R_p = T_polish[:3, :3]
-        yaw_p = float(np.arctan2(R_p[1, 0], R_p[0, 0]))
-        cy_p, sy_p = np.cos(yaw_p), np.sin(yaw_p)
-        R_yaw_p = np.array([[cy_p, -sy_p, 0.0],
-                            [sy_p,  cy_p, 0.0],
-                            [0.0,   0.0,  1.0]])
+        R_yaw_p = yaw_rotation_from(R_p)
         R_res_p = R_yaw_p.T @ R_p
         non_yaw_p = float(np.rad2deg(np.arccos(np.clip(
             (np.trace(R_res_p) - 1) / 2, -1.0, 1.0))))
@@ -715,18 +650,12 @@ def pairwise_registration(source_down, target_down,
     except Exception as e:
         print(f"      loop-ICP polish failed: {e}")
 
-    # Use tighter info distance after polish to lift the info matrix
-    # closer to adjacent-edge scale. Falls back to dist_fine if not polished.
+    # Use tighter info distance after polish to lift the info matrix closer to adjacent-edge scale. Falls back to dist_fine if not polished.
     info_distance = info_dist if polished else dist_fine
 
     # ── Final sanity check for uturn-cut edges ─────────────────────────────
-    # ICP+polish can silently rotate the cloud by any yaw (HVAC corridor
-    # walls are too symmetric for descriptor-driven refinement to lock
-    # onto the correct correspondence). For uturn-cut, we KNOW the relative
-    # yaw between the two segments' MASt3R worlds is ~180°. If best_T's
-    # final yaw is too far from 180°, the refinement wandered into a wrong
-    # basin — fall back to the exact-180° init T (less precise translation
-    # but at least the rotation is right).
+    # ICP+polish can silently rotate the cloud by any yaw (HVAC corridor walls are too symmetric for descriptor-driven refinement to lock onto the correct correspondence). 
+    # For uturn-cut, we KNOW the relative yaw between the two segments' MASt3R worlds is ~180°. If best_T's final yaw is too far from 180°, the refinement wandered into a wrong basin — fall back to the exact-180° init T (less precise translation but at least the rotation is right).
     if uturn_180_init_T is not None:
         R_final  = best_T[:3, :3]
         yaw_final = float(np.arctan2(R_final[1, 0], R_final[0, 0]))
@@ -745,8 +674,8 @@ def pairwise_registration(source_down, target_down,
 
     info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
         source_down, target_down, info_distance, best_T)
-
-    return best_T, info, scale, True
+    # edge: (4*4 best transfomation matrix, 6*6 information matrix), and pose graph ture. 
+    return best_T, info, True
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -759,7 +688,6 @@ def main():
     parser.add_argument("--reg_voxel", type=float, default=0.15, help="Voxel size for registration (coarser=faster, default: 0.15m)")
     parser.add_argument("--fitness_threshold", type=float, default=0.15, help="Min ICP fitness to accept a pair (default: 0.15)")
     parser.add_argument("--overlap_frames", type=int, default=10, help="Frames from each segment used for pose-based init (default: 10)")
-    parser.add_argument("--head_warmup_skip", type=int, default=0, help="Skip the first unreliable N overlap frames from first segments, which have no useful stereo depth")
     parser.add_argument("--no_local_icp", action="store_true", help="Use if you have per-frame pointcloud but don't want to use it or it perform worse than local ICP")
     parser.add_argument("--local_icp_radius", type=float, default=1.0, help="Neighbour radius (m) for local-ICP regio, how close could be defined as seen same part.")
     parser.add_argument("--known_loops", type=str, default="", help="Comma-separated list of known loop-closure pairs, e.g. 0-2, 1-3 ")
@@ -788,8 +716,10 @@ def main():
 
     # ── Resolve segment list ──
     exp_dirs = []
+    session_overlap = None
     session_overlap_per_seg = None
     session_uturn_cut_per_seg = None
+    manifest_indices = None   # filled in by either branch when a manifest is available
 
     if args.session_dir:
         session_dir = Path(args.session_dir)
@@ -800,11 +730,9 @@ def main():
 
         with open(manifest_path) as f:
             manifest = json.load(f)
-        full_overlap_per_seg     = manifest.get("overlap_per_segment")
-        full_uturn_cut_per_seg   = manifest.get("uturn_cut_per_segment")
 
         skipped = []
-        manifest_indices = []   # for each entry in exp_dirs, its index in the original manifest
+        manifest_indices = []
         for k, seg in enumerate(manifest["segments"]):
             exp_dir = Path(seg["exp_dir"])
             if not exp_dir.exists():
@@ -812,9 +740,7 @@ def main():
                 exp_candidates = list(exp_dir.glob("exp_*"))
                 if exp_candidates:
                     exp_dir = exp_candidates[0]
-
-            ply_path = exp_dir / "final_output" / "dense_pointcloud.ply"
-            if not ply_path.exists():
+            if not (exp_dir / "final_output" / "dense_pointcloud.ply").exists():
                 skipped.append(seg.get("segment_dir", str(exp_dir)))
                 continue
             exp_dirs.append(exp_dir)
@@ -824,28 +750,10 @@ def main():
             print(f"[INFO] Skipped {len(skipped)} segments without point clouds: "
                   + ", ".join(skipped))
 
-        # ── Remap per-segment arrays to LOCAL exp_dirs index space ─────────
-        # Same logic as the --segments auto-detect branch. Without this, when
-        # any segment is skipped (e.g. user re-ran only some segments after
-        # changing the cut), the pair loop accesses session_uturn_cut_per_seg
-        # with local indices but the array is in manifest indices — causing
-        # uturn_cut detection to silently use the wrong segment's flag and
-        # the FPFH+endpoint-anchor path to be skipped.
-        session_overlap = full_session_overlap
-        if full_overlap_per_seg is not None:
-            session_overlap_per_seg = [
-                int(full_overlap_per_seg[mi]) if mi < len(full_overlap_per_seg)
-                else (int(full_session_overlap) if full_session_overlap else 0)
-                for mi in manifest_indices
-            ]
-        if full_uturn_cut_per_seg is not None:
-            session_uturn_cut_per_seg = [
-                bool(full_uturn_cut_per_seg[mi])
-                if mi < len(full_uturn_cut_per_seg) else False
-                for mi in manifest_indices
-            ]
-        if skipped and (session_uturn_cut_per_seg is not None
-                        or session_overlap_per_seg is not None):
+        session_overlap, session_overlap_per_seg, session_uturn_cut_per_seg = (
+            _remap_manifest_arrays(manifest, manifest_indices, args.overlap_frames)
+        )
+        if skipped and (session_uturn_cut_per_seg is not None or session_overlap_per_seg is not None):
             print(f"[INFO] Remapped per-segment arrays for local indexing  "
                   f"(manifest_indices={manifest_indices})")
             if session_overlap_per_seg is not None:
@@ -858,34 +766,20 @@ def main():
 
     elif args.segments:
         exp_dirs = [Path(s) for s in args.segments]
-        # output_path determined below after session auto-detect
         output_path = None
 
-        # Try to auto-detect a session manifest from the segment paths so that
-        # --segments behaves consistently with --session_dir for overlap-frame
-        # selection. Without this, pose_based init pairs the WRONG frames
-        # (e.g. seg_j's frames 0-9 — MASt3R warmup — instead of frames 10-19
-        # which are the actual overlap zone under Plan E's block_overlap_extra).
-        # The auto-detect walks up two levels from each exp_dir:
-        #   <session_dir>/seg_<NNN>/<exp_dir>
-        # and looks for segments.json.
         candidate_sessions = set()
         for exp_dir in exp_dirs:
             possible = exp_dir.parent.parent
             if (possible / "segments.json").exists():
                 candidate_sessions.add(possible)
+
         if len(candidate_sessions) == 1:
             auto_session = candidate_sessions.pop()
             with open(auto_session / "segments.json") as f:
                 manifest = json.load(f)
-            full_overlap_per_seg     = manifest.get("overlap_per_segment")
-            full_session_overlap     = manifest.get("overlap_frames")
-            full_uturn_cut_per_seg   = manifest.get("uturn_cut_per_segment")
 
-            # Map each passed exp_dir to its index in the manifest, so
-            # overlap_per_segment[j_in_manifest] refers to the correct entry
-            # even when user passes a subset (e.g. only seg_0 and seg_1).
-            manifest_indices = []
+            # Build manifest_exp_dirs to match user-provided paths against manifest entries
             manifest_exp_dirs = []
             for seg in manifest["segments"]:
                 me = Path(seg["exp_dir"])
@@ -895,60 +789,37 @@ def main():
                     if cands:
                         me = cands[0]
                 manifest_exp_dirs.append(me.resolve())
-            for ed in exp_dirs:
+
+            manifest_indices = []
+            for exp_dir in exp_dirs:
                 try:
-                    idx = manifest_exp_dirs.index(ed.resolve())
+                    idx = manifest_exp_dirs.index(exp_dir.resolve())
                 except ValueError:
                     idx = -1
                 manifest_indices.append(idx)
 
             if -1 in manifest_indices:
-                # At least one segment isn't in the manifest — fall back to
-                # plain --segments behavior (legacy default overlap)
                 print(f"[WARN] --segments: some paths not in manifest at "
                       f"{auto_session}/segments.json — using default overlap "
                       f"(={args.overlap_frames}). Pair frames may be wrong.")
             else:
-                # Resolve session_overlap_per_seg in the order of passed segments.
-                # We need entry [j] in our local list to map to the manifest
-                # entry that describes the overlap of segment manifest_indices[j]
-                # with manifest_indices[j-1].
-                #
-                # Plan E stores overlap_per_segment[k] = overlap between
-                # manifest segment k and segment k-1.
-                if full_overlap_per_seg is not None:
-                    session_overlap_per_seg = [
-                        int(full_overlap_per_seg[mi]) if mi < len(full_overlap_per_seg)
-                        else (int(full_session_overlap) if full_session_overlap else args.overlap_frames)
-                        for mi in manifest_indices
-                    ]
-                if full_session_overlap is not None:
-                    session_overlap = int(full_session_overlap)
-                # Map uturn_cut_per_segment through the manifest indices the
-                # same way overlap_per_segment is mapped, so that the local
-                # seg_j corresponds to the correct manifest entry.
-                if full_uturn_cut_per_seg is not None:
-                    session_uturn_cut_per_seg = [
-                        bool(full_uturn_cut_per_seg[mi])
-                        if mi < len(full_uturn_cut_per_seg) else False
-                        for mi in manifest_indices
-                    ]
-                # Use auto-detected session dir for output (same as --session_dir)
+                session_overlap, session_overlap_per_seg, session_uturn_cut_per_seg = (
+                    _remap_manifest_arrays(manifest, manifest_indices, args.overlap_frames)
+                )
                 output_path = args.output or str(auto_session / "merged_multiway.ply")
                 print(f"[INFO] --segments: auto-detected manifest at "
                       f"{auto_session}/segments.json")
                 print(f"       manifest indices for passed segments: {manifest_indices}")
                 if session_overlap_per_seg is not None:
-                    print(f"       overlap_per_segment (mapped): "
-                          f"{session_overlap_per_seg}")
+                    print(f"       overlap_per_segment (mapped): {session_overlap_per_seg}")
                 elif session_overlap is not None:
                     print(f"       overlap_frames: {session_overlap}")
+
         elif len(candidate_sessions) > 1:
             print(f"[WARN] --segments: multiple candidate session manifests "
                   f"found ({len(candidate_sessions)}), skipping auto-detect. "
                   f"Use --session_dir for explicit selection.")
 
-        # Fallback: if no session was auto-detected, default to pwd
         if output_path is None:
             output_path = args.output or "merged_multiway.ply"
 
@@ -961,13 +832,21 @@ def main():
         print("[ERROR] Need at least 2 segments")
         sys.exit(1)
 
+    # Display label: local index plus manifest index (when known) so the user
+    # can correlate console output with the segment dirs they passed in.
+    def seg_label(local_idx: int) -> str:
+        if manifest_indices is not None and 0 <= local_idx < len(manifest_indices):
+            return f"seg_{local_idx}(m{manifest_indices[local_idx]})"
+        return f"seg_{local_idx}"
+
     print(f"Segments: {N}")
+    if manifest_indices is not None:
+        print(f"  local→manifest mapping: "
+              + ", ".join(f"{i}→{manifest_indices[i]}" for i in range(N)))
     reg_voxel = args.reg_voxel
     out_voxel = args.voxel_size
 
     # Pose-based init must use only the physically-shared overlap frames.
-    # Manifest's overlap_frames is the source of truth; --overlap_frames acts
-    # as an upper cap (use fewer for robustness; never more than physical).
     if session_overlap is not None:
         effective_overlap = min(args.overlap_frames, session_overlap)
         if args.overlap_frames > session_overlap:
@@ -992,37 +871,11 @@ def main():
     # ── Step 2: N×N pairwise registration ──
     print(f"\n[2/4] Pairwise registration ({N*(N-1)//2} pairs)...")
     pose_graph = o3d.pipelines.registration.PoseGraph()
-
-    # IMPORTANT: nodes are pre-allocated as identity here, but their poses
-    # are OVERWRITTEN in the adjacent-edge loop below using accumulated
-    # odometry. Open3D's pose graph optimizer is non-convex for relative
-    # rotations beyond ~45°; with identity init and a large yaw edge (e.g.
-    # 96° at an L-corner) it converges to a mirror-image local minimum that
-    # puts the segment on a tilted plane. Chaining
-    # `node[j].pose = node[i].pose @ T_pairwise` keeps the init in the
-    # correct basin so optimization actually refines (rather than discovers)
-    # the answer. Pre-allocating all N nodes lets non-adjacent loop-closure
-    # edges reference any node id during the main loop without ordering
-    # constraints.
     for _ in range(N):
         pose_graph.nodes.append(o3d.pipelines.registration.PoseGraphNode(np.eye(4)))
     node_init_poses = [np.eye(4)] * N
     node_init_poses[0] = np.eye(4)   # reference
 
-    # Track pairwise scale estimates to compute per-segment scale
-    # pairwise_scales[(i,j)] = scale to apply to seg_j to match seg_i's size
-    pairwise_scales = {}
-
-    # Track uturn-cut adjacent pairs that fail FPFH+ICP+yaw_projection. After
-    # the main loop we run a chain-derived fallback: if there's any other path
-    # through the graph from i to j (e.g. via a known loop closure + other
-    # adjacent edges), compose those edge transforms to derive an init T,
-    # then refine with ICP. Solves the case where FPFH cannot find the right
-    # correspondence between pre- and post-U-turn views of the same corridor
-    # (HVAC metal walls are too self-similar for descriptor matching).
-    failed_uturn_cuts: list[tuple[int, int]] = []
-
-    # Validate --known_loops indices against N
     invalid = [(i, j) for (i, j) in known_loops if i >= N or j >= N]
     if invalid:
         print(f"[ERROR] --known_loops references segments outside [0, {N-1}]: "
@@ -1034,7 +887,7 @@ def main():
         n_speculative_skipped = sum(
             1
             for i in range(N)
-            for j in range(i + 1, N)
+            for j in range(i + 1, N) # neigbhor 
             if (j != i + 1) and ((i, j) not in known_loops)
         )
         print(f"  Topology: chain + known loops {sorted(known_loops)}  "
@@ -1045,12 +898,6 @@ def main():
         for j in range(i + 1, N):
             is_adjacent = (j == i + 1)
             is_known_loop = (i, j) in known_loops
-            # uturn_cut_per_segment[j] == True means the boundary between
-            # seg_{j-1} and seg_j was a U-turn cut: the cluster of frames in
-            # the U-turn was DROPPED from both segments, so there are NO
-            # shared physical frames. pose_based init (which composes
-            # poses[i] @ inv(poses[j]) at common overlap frames) cannot work
-            # — fall through to FPFH+RANSAC+ICP+polish path instead.
             is_uturn_cut = (
                 is_adjacent
                 and session_uturn_cut_per_seg is not None
@@ -1058,16 +905,9 @@ def main():
                 and bool(session_uturn_cut_per_seg[j])
             )
 
-            # If --known_loops was provided, skip any non-adjacent pair that
-            # the user did not explicitly mark as a real loop. This bypasses
-            # RANSAC entirely on pairs known to be physically unrelated
-            # (e.g. (1,3) in a 4-segment closed-loop trajectory where seg_1
-            # is outbound midway and seg_3 is the return endpoint — they
-            # share no physical overlap, RANSAC can only find false matches).
             if known_loops and not is_adjacent and not is_known_loop:
-                print(f"  seg_{i} ↔ seg_{j} (skipped, not in --known_loops)")
+                print(f"  {seg_label(i)} ↔ {seg_label(j)} (skipped, not in --known_loops)")
                 continue
-
             if is_uturn_cut:
                 tag = "adjacent uturn-cut (FPFH)"
             elif is_adjacent:
@@ -1076,45 +916,15 @@ def main():
                 tag = "known-loop"
             else:
                 tag = "loop"
-            print(f"  seg_{i} ↔ seg_{j} ({tag})...", end=" ")
+            print(f"  {seg_label(i)} ↔ {seg_label(j)} ({tag})...", end=" ")
 
-            # Pose-based init for adjacent pairs only — and ONLY if there are
-            # shared physical frames (i.e. NOT a U-turn cut). U-turn-cut
-            # adjacent pairs have head_overlap=0 by construction (the
-            # segmenter dropped the U-turn cluster), so pose_init=None and
-            # the function falls through to the FPFH path below.
-            # Read actual frame indices from directory names — handles skipped
-            # or non-contiguous frames (e.g. manually sliced segments).
+            # scene 1: real adjacent without U-turn
             pose_init = None
             if is_adjacent and not is_uturn_cut:
-                def projected_frame_indices(exp_dir: Path) -> list[int]:
-                    """
-                    Return frame indices that were actually projected into the
-                    point cloud.  Reads final_output/projected_frames.json written
-                    by back_projection.py (respects --skip_frames).
-                    Falls back to all frame directories if the manifest is absent
-                    (older runs without the manifest).
-                    """
-                    manifest = exp_dir / "final_output" / "projected_frames.json"
-                    if manifest.exists():
-                        with open(manifest) as f:
-                            return json.load(f)
-                    # Fallback: list frame directories (ignores skipped frames)
-                    frames_dir = exp_dir / "frames"
-                    if not frames_dir.exists():
-                        return []
-                    dirs = sorted(
-                        d for d in frames_dir.iterdir()
-                        if d.is_dir() and d.name.startswith("frame_"))
-                    return [int(d.name.split("_")[1]) for d in dirs]
-
                 idx_i = projected_frame_indices(exp_dirs[i])
                 idx_j = projected_frame_indices(exp_dirs[j])
 
                 if idx_i and idx_j:
-                    # Per-pair overlap: plan E's block_overlap_extra makes
-                    # adjacent overlaps vary, so read from the per-segment
-                    # list when available. Fall back to the legacy int.
                     if session_overlap_per_seg is not None and j < len(session_overlap_per_seg):
                         pair_overlap = int(session_overlap_per_seg[j])
                     elif session_overlap is not None:
@@ -1126,52 +936,22 @@ def main():
                     pair_overlap = min(pair_overlap, len(idx_i), len(idx_j))
                     n_overlap    = min(args.overlap_frames, pair_overlap)
 
-                    # Warmup: skip the FIRST `warmup` overlap frames on the
-                    # source (head) side because MASt3R startup poses are
-                    # unreliable. The corresponding TAIL frames must also be
-                    # skipped so tail[k] / head[k] still index the same source
-                    # frame.
-                    warmup = max(0, args.head_warmup_skip)
-                    paired = n_overlap - warmup
-                    if paired < 3:
-                        print(f"\n    [WARN] head_warmup_skip={warmup} leaves "
-                              f"only {paired} paired frames (<3); ignoring warmup.")
-                        warmup = 0
-                        paired = n_overlap
-
-                    # IMPORTANT — with plan E's flanking overlap, the LAST
-                    # `paired` frames of seg_i correspond to the LAST `paired`
-                    # frames of seg_j's overlap window, NOT the first. seg_i's
-                    # tail[k] and seg_j's head[k] must refer to the same
-                    # source frame for pose composition to be valid.
-                    #
-                    #   overlap zone in source: [src_a, src_b]   (pair_overlap frames)
-                    #   In seg_i (tail):  idx_i[-pair_overlap:]  spans [src_a, src_b]
-                    #   In seg_j (head):  idx_j[:pair_overlap]   spans [src_a, src_b]
-                    #
-                    # We pick the LAST `paired` from each (skipping `warmup`
-                    # at the head start), so the pairing covers source frames
-                    # [src_a + warmup, src_b]:
-                    tail_indices = idx_i[-paired:]
-                    head_start   = pair_overlap - paired
-                    head_indices = idx_j[head_start : head_start + paired]
+                    # IMPORTANT — with plan E's flanking overlap, the LAST `n_overlap` frames of seg_i correspond to the LAST `n_overlap` frames of seg_j's overlap window
+                    tail_indices = idx_i[-n_overlap:]
+                    head_start   = pair_overlap - n_overlap
+                    head_indices = idx_j[head_start : head_start + n_overlap]
                     pose_init = compute_pose_based_init(
                         exp_dirs[i], exp_dirs[j], tail_indices, head_indices)
                     if pose_init is not None:
-                        print(f"\n    pose init: seg_{i} frames {tail_indices[0]}-"
-                              f"{tail_indices[-1]} ↔ seg_{j} frames "
+                        print(f"\n    pose init: {seg_label(i)} frames {tail_indices[0]}-"
+                              f"{tail_indices[-1]} ↔ {seg_label(j)} frames "
                               f"{head_indices[0]}-{head_indices[-1]}"
-                              f"  (pair_overlap={pair_overlap}, warmup={warmup})",
+                              f"  (pair_overlap={pair_overlap})",
                               end="")
 
             # Load full per-segment poses. Two consumers:
             #   1. local-ICP region discovery (only for has_visual_overlap)
-            #   2. uturn-cut endpoint-anchored 180° init (uses seg_i's last
-            #      pose + seg_j's first pose to anchor the U-turn pivot)
-            # Both are adjacent-only, so load poses whenever is_adjacent.
-            # source_exp_dir/target_exp_dir are passed for the local-ICP
-            # path (needs the slice/ directory). local_overlap_icp_refine
-            # internally guards against missing slice/ directories.
+            #   2. uturn-cut endpoint-anchored 180° init (uses seg_i's last pose + seg_j's first pose to anchor the U-turn pivot)
             has_visual_overlap = is_adjacent and not is_uturn_cut
             need_exp_dirs      = is_adjacent   # both adjacent paths use them
             source_poses_full = (_load_all_poses(exp_dirs[j])
@@ -1179,7 +959,7 @@ def main():
             target_poses_full = (_load_all_poses(exp_dirs[i])
                                  if is_adjacent else None)
 
-            T, info, scale, ok = pairwise_registration(
+            T, info, ok = pairwise_registration(
                 clouds_down[j], clouds_down[i],  # source=j, target=i
                 fpfhs[j], fpfhs[i],
                 clouds_full[j], clouds_full[i],
@@ -1191,183 +971,26 @@ def main():
                 target_poses_full=target_poses_full,
                 local_icp_neighbor_radius=args.local_icp_radius,
                 enable_local_icp=(not args.no_local_icp),
-                # For U-turn-cut adjacent pairs, the relative rotation is by
-                # construction ~180°. Force yaw_flip as the only candidate so
-                # FPFH descriptor ambiguity on symmetric corridor walls
-                # cannot pick yaw_same (no flip) — which would place the
-                # post-U-turn segment as if it continued in the same direction.
                 force_yaw_flip=is_uturn_cut)
 
             if ok:
-                pairwise_scales[(i, j)] = scale
-                # Edge "uncertainty" controls Open3D's line-process pruning.
-                #   uncertain=False → hard constraint, survives global optimization
-                #   uncertain=True  → soft constraint, can be auto-pruned if its
-                #                     residual is large relative to other edges
-                # Open3D's line-process pruning has a hardcoded internal cutoff
-                # that fires regardless of edge_prune_threshold; we previously
-                # confirmed `edge_prune_threshold=1e6` doesn't actually prevent
-                # uncertain edges from being dropped (a real loop with high
-                # fitness still got pruned).
-                #
                 # Policy:
                 #   adjacent (including uturn-cut)        → False (always trust)
-                #   --known_loops declared by the user   → False (user asserted
-                #                                          this is a real loop;
-                #                                          do not let line process
-                #                                          override that assertion)
-                #   speculative non-adjacent (other)      → True  (let line
-                #                                          process auto-reject
-                #                                          if needed)
+                #   --known_loops declared by the user   → False (user asserted this is a real loop; do not let line process override that assertion)
+                #   speculative non-adjacent (other)      → True  (let line process auto-reject if needed)
                 uncertain = (not is_adjacent) and (not is_known_loop)
-                # IMPORTANT — convention fix. pairwise_registration was called
-                # with source=clouds_down[j], target=clouds_down[i], so the
-                # returned T maps seg_j → seg_i. Open3D's PoseGraphEdge stores
-                # T as "source frame → target frame", so we must put j as
-                # source and i as target. Calling it with (i, j, T) (as the
-                # code did historically) inverts the relation and Open3D ends
-                # up setting node[j].pose = inv(T), which produces a merged
-                # cloud where adjacent segments don't align (the symptom that
-                # surfaced as a 20° tilt + 8m offset after the R_imu_to_cam
-                # fix exposed it).
-                pose_graph.edges.append(
-                    o3d.pipelines.registration.PoseGraphEdge(
-                        j, i, T, info, uncertain=uncertain))
+                # note here the parameter should be "source, targer, info, uncertain"
+                pose_graph.edges.append(o3d.pipelines.registration.PoseGraphEdge(j, i, T, info, uncertain=uncertain))
                 print(f" ✓")
 
-                # Chain odometry for the NEXT adjacent edge so node[j] starts
-                # in the right basin. Open3D's optimization isn't reliable
-                # past ~45° relative yaw from identity init — for an L-corner
-                # at 96° it converges to a 180°-flip-plus-tilt mirror state.
-                # Pre-loading node[j].pose = node[i].pose @ T fixes this.
-                # Loop-closure (non-adjacent) edges don't update the init
-                # chain — they only contribute as constraints in optimization.
                 if is_adjacent:
                     node_init_poses[j] = node_init_poses[i] @ T
                     pose_graph.nodes[j].pose = node_init_poses[j]
             else:
                 print(f" ✗ (below threshold)")
                 if is_adjacent:
-                    # Adjacent edge failed → can't chain odometry further.
-                    # Fall back to the last known init so the next adjacent
-                    # pair (if any) can pick up the chain.
                     node_init_poses[j] = node_init_poses[i].copy()
                     pose_graph.nodes[j].pose = node_init_poses[j]
-                    if is_uturn_cut:
-                        failed_uturn_cuts.append((i, j))
-
-    # ── Chain-derive fallback for failed uturn-cut adjacent edges ────────────
-    # If FPFH+RANSAC+ICP failed to align the two halves of a U-turn (common in
-    # HVAC corridors where pre/post U-turn views of the same wall are too
-    # self-similar for descriptors to disambiguate), try to derive the missing
-    # edge by walking the pose graph through other edges that DID succeed
-    # (typically: chain forward to a loop-closure node, hop via the loop, walk
-    # back). Then refine the derived T with ICP and add the edge.
-    if failed_uturn_cuts:
-        print(f"\n  Chain-derive fallback for {len(failed_uturn_cuts)} failed "
-              f"uturn-cut edge(s)...")
-
-        def derive_T_via_chain(src_node: int, tgt_node: int):
-            """BFS through existing pose_graph edges (either direction) to
-            find any path from src to tgt. Returns T_derived such that
-            T_derived @ p_in_src = p_in_tgt — i.e. T maps src frame → tgt
-            frame. Returns None if no path exists.
-            """
-            adj: dict[int, list[tuple[int, np.ndarray]]] = {
-                k: [] for k in range(N)
-            }
-            for edge in pose_graph.edges:
-                s = edge.source_node_id
-                t = edge.target_node_id
-                T = np.array(edge.transformation)
-                # Edge T maps source→target (per our PoseGraphEdge convention).
-                adj[s].append((t, T))
-                adj[t].append((s, np.linalg.inv(T)))
-
-            # BFS, tracking accumulated T (src frame → current frame)
-            visited = {src_node: np.eye(4)}
-            from collections import deque as _deque
-            queue = _deque([src_node])
-            while queue:
-                node = queue.popleft()
-                if node == tgt_node:
-                    return visited[node]
-                for next_node, T_step in adj[node]:
-                    if next_node in visited:
-                        continue
-                    # Compose: src→node, then node→next_node = src→next_node.
-                    # T_step maps node frame → next_node frame, so
-                    # T_step @ visited[node] takes src points and gives
-                    # them in next_node frame.
-                    visited[next_node] = T_step @ visited[node]
-                    queue.append(next_node)
-            return None
-
-        for (i, j) in failed_uturn_cuts:
-            # We want T_edge such that PoseGraphEdge(source=j, target=i, T_edge)
-            # is consistent — T_edge maps seg_j → seg_i.
-            T_init = derive_T_via_chain(src_node=j, tgt_node=i)
-            if T_init is None:
-                print(f"    seg_{i} ↔ seg_{j}: no alternative path in graph "
-                      f"— graph stays disconnected here")
-                continue
-
-            # Refine with ICP from the derived init. We use point-to-point on
-            # the downsampled clouds with a tight correspondence distance to
-            # avoid wandering off to a wrong basin (the whole reason FPFH
-            # failed here is repetitive geometry — ICP without a good init
-            # would have the same problem; the init makes it work).
-            icp_dist = reg_voxel * 2.0
-            try:
-                result = o3d.pipelines.registration.registration_icp(
-                    clouds_down[j], clouds_down[i],
-                    max_correspondence_distance=icp_dist,
-                    init=T_init,
-                    estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
-                )
-            except Exception as e:
-                print(f"    seg_{i} ↔ seg_{j}: ICP refine failed: {e}")
-                continue
-
-            # How much did ICP shift the derived T? Large shift = ICP wandered
-            # off due to repetitive geometry. Reject in that case.
-            dt_icp = float(np.linalg.norm(
-                result.transformation[:3, 3] - T_init[:3, 3]))
-            if dt_icp > 1.0:
-                print(f"    seg_{i} ↔ seg_{j}: ICP shifted derived T by "
-                      f"{dt_icp*100:.0f}cm (>1m), using chain T as-is")
-                T_final = T_init
-                fitness  = float("nan")
-                rmse     = float("nan")
-            elif result.fitness < 0.30:
-                print(f"    seg_{i} ↔ seg_{j}: ICP fitness {result.fitness:.3f} "
-                      f"too low, using chain T as-is")
-                T_final = T_init
-                fitness  = result.fitness
-                rmse     = result.inlier_rmse
-            else:
-                T_final = result.transformation
-                fitness  = result.fitness
-                rmse     = result.inlier_rmse
-                print(f"    seg_{i} ↔ seg_{j}: chain-init refined with ICP  "
-                      f"fitness={fitness:.3f}  rmse={rmse:.4f}  "
-                      f"dt={dt_icp*100:.1f}cm")
-
-            # Build info matrix from the refined T
-            info = o3d.pipelines.registration.get_information_matrix_from_point_clouds(
-                clouds_down[j], clouds_down[i], icp_dist, T_final)
-            # Mark certain — this IS an adjacent chain edge, just sourced via
-            # chain composition instead of direct FPFH match. The line-process
-            # in global optimization would otherwise prune a high-RMSE edge.
-            pose_graph.edges.append(
-                o3d.pipelines.registration.PoseGraphEdge(
-                    j, i, T_final, info, uncertain=False))
-
-            # Update node_init chain so any subsequent nodes (if we ever add
-            # them) see consistent init poses.
-            node_init_poses[j] = node_init_poses[i] @ T_final
-            pose_graph.nodes[j].pose = node_init_poses[j]
-
     # Check connectivity
     n_edges = len(pose_graph.edges)
     print(f"\n  Pose graph: {N} nodes, {n_edges} edges")
@@ -1380,7 +1003,7 @@ def main():
     if loop_edges:
         print(f"  Loop closures detected: {len(loop_edges)}")
         for e in loop_edges:
-            print(f"    seg_{e.source_node_id} ↔ seg_{e.target_node_id}")
+            print(f"    {seg_label(e.source_node_id)} ↔ {seg_label(e.target_node_id)}")
     else:
         print(f"  No loop closures detected (only sequential edges)")
 
@@ -1394,8 +1017,8 @@ def main():
 
     option = o3d.pipelines.registration.GlobalOptimizationOption(
         max_correspondence_distance=reg_voxel * 1.5,
-        edge_prune_threshold=1e6,          # was 0.25 — disable line-process pruning
-        preference_loop_closure=5.0,       # was default 1.0 — boost loop edge weight
+        edge_prune_threshold=0.25,         
+        preference_loop_closure=1.0,
         reference_node=0)
 
     o3d.pipelines.registration.global_optimization(
@@ -1412,44 +1035,15 @@ def main():
     print("  Optimized poses:")
     for i, node in enumerate(pose_graph.nodes):
         t = node.pose[:3, 3]
-        print(f"    seg_{i}: translation = [{t[0]:.3f}, {t[1]:.3f}, {t[2]:.3f}]")
-    # ── Compute per-segment scale relative to seg_0 ──
-    # Use shortest-path scale from pairwise estimates.
-    # For each segment j, find the chain of edges back to seg_0 and multiply scales.
-    seg_scales = [1.0] * N  # seg_0 = 1.0
-
-    # Simple BFS to find scale path from 0 to each node
-    from collections import deque
-    visited = {0}
-    queue = deque([0])
-    while queue:
-        node = queue.popleft()
-        for (a, b), s in pairwise_scales.items():
-            # edge (a,b) means: scale s maps seg_b into seg_a's size
-            if a == node and b not in visited:
-                seg_scales[b] = seg_scales[a] * s
-                visited.add(b)
-                queue.append(b)
-            elif b == node and a not in visited:
-                seg_scales[a] = seg_scales[b] / s
-                visited.add(a)
-                queue.append(a)
-
-    print(f"\n  Per-segment scales (relative to seg_0):")
-    for i in range(N):
-        print(f"    seg_{i}: {seg_scales[i]:.4f}")
-
+        print(f"    {seg_label(i)}: translation = [{t[0]:.3f}, {t[1]:.3f}, {t[2]:.3f}]")
     # ── Step 4: Merge ──
     print(f"\n[4/4] Merging...")
     merged = o3d.geometry.PointCloud()
     for i, pcd in enumerate(clouds_full):
         tmp = o3d.geometry.PointCloud(pcd)
-        # Apply scale first, then pose transform
-        if abs(seg_scales[i] - 1.0) > 0.01:
-            tmp.scale(seg_scales[i], center=tmp.get_center())
         tmp.transform(pose_graph.nodes[i].pose)
         merged += tmp
-        print(f"  seg_{i}: scale={seg_scales[i]:.3f}  +{len(pcd.points):,} points")
+        print(f"  {seg_label(i)}: +{len(pcd.points):,} points")
 
     print(f"  Total before downsample: {len(merged.points):,}")
 

@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-stitch_pointclouds.py
----------------------
+stitch_pointclouds_video.py
+---------------------------
 Stitch multiple segment point clouds into a single merged point cloud.
+
+ALTERNATIVE PIPELINE — primarily for the segment_video.py source.
+The active OAK-D capture pipeline uses stitch_multiway.py; this script is
+preserved for the video-segmentation workflow where overlap is defined by
+time ranges rather than copied frames.
 
 Supports two source modes:
   - OAK-D capture (capture_adaptive.py): overlap is defined by copied frames,
@@ -22,8 +27,8 @@ Algorithm:
   4. Optional: voxel downsample to reduce redundancy in overlap zones.
 
 Usage:
-    python script/stitch_pointclouds.py --session_dir <path_to_session>
-    python script/stitch_pointclouds.py --segments seg0/exp_xxx seg1/exp_xxx seg2/exp_xxx
+    python script/stitch_pointclouds_video.py --session_dir <path_to_session>
+    python script/stitch_pointclouds_video.py --segments seg0/exp_xxx seg1/exp_xxx seg2/exp_xxx
 
 Options:
     --session_dir     Path to session_<ts> directory containing segments.json

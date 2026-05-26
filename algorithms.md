@@ -266,7 +266,7 @@ Implements the deduplication + percentile-band lstsq used by both `evaluate_qual
 
 ---
 
-## Step D1 — Sequential stitch ([stitch_pointclouds.py](script/stitch_pointclouds.py))
+## Step D1 — Sequential stitch ([stitch_pointclouds_video.py](script/stitch_pointclouds_video.py))
 
 ### Pipeline per adjacent pair `(i, j)`
 1. **Voxel downsample** both clouds (`reg_voxel`, default 0.05 m).

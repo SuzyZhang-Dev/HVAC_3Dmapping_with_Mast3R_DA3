@@ -27,7 +27,7 @@ Output:
         seg_001/exp_NNN/
         ...
 
-The session_manifest.json is compatible with stitch_pointclouds.py --session_dir.
+The session_manifest.json is compatible with stitch_pointclouds_video.py --session_dir.
 """
 
 import argparse
@@ -366,7 +366,7 @@ def main():
             "frame_count": 0,
         })
 
-    # Write session manifest (compatible with stitch_pointclouds.py)
+    # Write session manifest (compatible with stitch_pointclouds_video.py)
     if existing_manifest:
         # Append to existing manifest
         manifest = existing_manifest
@@ -407,7 +407,7 @@ def main():
         print()
 
     print(f"  # --- Stitch all segments ---")
-    print(f"  python script/stitch_pointclouds.py --session_dir {session_dir}")
+    print(f"  python script/stitch_pointclouds_video.py --session_dir {session_dir}")
     print(f"{'='*60}")
 
 
