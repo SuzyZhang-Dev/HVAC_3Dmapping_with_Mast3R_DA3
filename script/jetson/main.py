@@ -99,10 +99,23 @@ def _count_saved_frames() -> int:
 
 
 def _find_latest_image() -> Optional[Path]:
+    """Return the most recently saved rgb.jpg, scoped to the latest experiment.
+
+    Previously this used rglob across ALL experiments, which was slow and
+    occasionally returned a frame from a stale session. We now first find the
+    most recent exp_* directory, then look only inside it.
+    """
     output = Path(OUTPUT_DIR)
     if not output.exists():
         return None
-    images = list(output.rglob("rgb.jpg"))
+    # Find the most recent exp_* directory by mtime
+    exps = [d for d in output.iterdir()
+            if d.is_dir() and d.name.startswith("exp_")]
+    if not exps:
+        return None
+    latest_exp = max(exps, key=lambda d: d.stat().st_mtime)
+    # Look only inside the latest experiment
+    images = list(latest_exp.rglob("rgb.jpg"))
     if not images:
         return None
     return max(images, key=lambda p: p.stat().st_mtime)
@@ -351,7 +364,15 @@ async def preview_latest(_user: str = Depends(verify)):
     img = _find_latest_image()
     if img is None:
         raise HTTPException(status_code=404, detail="No frames available")
-    return FileResponse(str(img), media_type="image/jpeg")
+    return FileResponse(
+        str(img),
+        media_type="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @app.get("/experiments")

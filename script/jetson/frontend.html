@@ -492,7 +492,7 @@
 
     async function autoPreview() {
       try {
-        const res = await fetch('/preview/latest');
+        const res = await fetch('/preview/latest?t=' + Date.now(), { cache: 'no-store' });
         if (!res.ok) return;
         const blob = await res.blob();
         if (currentPreviewUrl) URL.revokeObjectURL(currentPreviewUrl);
@@ -621,7 +621,9 @@
     // ── Preview ────────────────────────────────────────────────────────────────────
     async function loadPreview() {
       try {
-        const res = await fetch('/preview/latest');
+        // Cache-busting: each request has a unique URL so the browser
+        // never serves a stale cached blob.
+        const res = await fetch('/preview/latest?t=' + Date.now(), { cache: 'no-store' });
         if (res.status === 401) { location.reload(); return; }
         if (!res.ok) { showToast('No frames available yet'); return; }
         const img = document.getElementById('previewImg');
