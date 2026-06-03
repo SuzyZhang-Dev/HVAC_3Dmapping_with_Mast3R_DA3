@@ -33,7 +33,7 @@ from geometry_utils import project_sparse_to_depth
 # Lower thresholds / smaller voxels → denser cloud.
 
 # Per-pixel depth validity range (metres).
-DEPTH_MIN              = 0.5     
+DEPTH_MIN              = 0.3    
 DEPTH_MAX              = 10.0    
 
 # 3×3 neighbourhood validity filter: keep pixel only if ≥50% of its
@@ -55,7 +55,7 @@ MEDIAN_DEVIATION_RATIO = 0.3
 # Final cloud post-processing.
 VOXEL_SIZE             = 0.02
 SOR_NB_NEIGHBORS       = 20
-SOR_STD_RATIO          = 3.0
+SOR_STD_RATIO          = 2.0
 
 # TSDF fusion (only used when --tsdf is passed). trunc >= pose drift magnitude to merge ghost layers.
 TSDF_VOXEL             = 0.03    # voxel edge length (m)
@@ -322,7 +322,8 @@ def main():
             fx, fy, cx, cy = mast3r_intrinsics(
                 focals[i], pp[i], (mast3r_H, mast3r_W), H, W)
 
-        valid = (depth > DEPTH_MIN) & (depth < DEPTH_MAX) & np.isfinite(depth)
+        # valid = (depth > DEPTH_MIN) & (depth < DEPTH_MAX) & np.isfinite(depth)
+        valid = (depth > DEPTH_MIN) & (depth < args.max_depth) & np.isfinite(depth)
         valid_ratio = uniform_filter(valid.astype(np.float32), size=VALID_NEIGH_KERNEL)
         valid = valid & (valid_ratio > VALID_NEIGH_RATIO)
 
