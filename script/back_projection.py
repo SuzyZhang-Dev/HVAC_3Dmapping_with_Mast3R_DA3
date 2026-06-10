@@ -286,7 +286,29 @@ def main():
         poses = poses_metric   # downstream back-projection uses metric poses
 
     # ── Back-projection ──────────────────────────────────────────────────────
-    all_points, all_colors = [], []
+    # Incremental accumulation: buffer a few frames of raw points, then fold
+    # them into a running cloud and voxel-downsample, so memory stays bounded
+    # even for long, dense (fused/da3 = 100% valid) sequences. Avoids holding
+    # tens of millions of raw points + a giant final concatenate/SOR (the hang
+    # on long ducts). Result is identical for short sequences.
+    buf_pts, buf_cols = [], []
+    running = o3d.geometry.PointCloud()
+    FLUSH_EVERY = 25
+
+    def flush_buffer():
+        nonlocal running
+        if not buf_pts:
+            return
+        p = o3d.geometry.PointCloud()
+        p.points = o3d.utility.Vector3dVector(
+            np.concatenate(buf_pts, axis=0).astype(np.float64))
+        if buf_cols:
+            p.colors = o3d.utility.Vector3dVector(
+                np.concatenate(buf_cols, axis=0).astype(np.float64))
+        buf_pts.clear(); buf_cols.clear()
+        running += p
+        running = running.voxel_down_sample(voxel_size=VOXEL_SIZE)
+
     input_source = cfg_str(cfg, "input_source")
     image_name   = "rgb.jpg" if input_source == "video" else "mono_left.jpg"
 
@@ -363,11 +385,13 @@ def main():
         Z_cam   = depth[valid]
         pts_cam = np.stack([X_cam, Y_cam, Z_cam, np.ones(X_cam.shape[0])], axis=0)
         pts_w   = (pose @ pts_cam)[:3].T
-        all_points.append(pts_w)
+        buf_pts.append(pts_w.astype(np.float32))
 
+        cur_colors = None
         if rgb_bgr is not None:
             rgb = cv2.cvtColor(rgb_bgr, cv2.COLOR_BGR2RGB)
-            all_colors.append(rgb[valid].astype(np.float64) / 255.0)
+            cur_colors = (rgb[valid].astype(np.float32) / 255.0)
+            buf_cols.append(cur_colors)
 
         # TSDF integration (separate pass — concat output above is untouched).
         if tsdf_vol is not None and rgb_bgr is not None:
@@ -395,9 +419,12 @@ def main():
             slice_dir.mkdir(exist_ok=True)
             pcd_s = o3d.geometry.PointCloud()
             pcd_s.points = o3d.utility.Vector3dVector(pts_w)
-            if img_path.exists():
-                pcd_s.colors = o3d.utility.Vector3dVector(all_colors[-1])
+            if cur_colors is not None:
+                pcd_s.colors = o3d.utility.Vector3dVector(cur_colors.astype(np.float64))
             o3d.io.write_point_cloud(str(slice_dir / f"frame_{i:06d}.ply"), pcd_s)
+
+        if len(buf_pts) >= FLUSH_EVERY:
+            flush_buffer()
 
     # ── Save manifest ────────────────────────────────────────────────────────
     projected = [i for i in range(len(depth_files)) if i not in skip_set]
@@ -407,15 +434,14 @@ def main():
     print(f"Projected frame manifest → {manifest}  ({len(projected)} frames)")
 
     # ── Save PLY ─────────────────────────────────────────────────────────────
-    all_points = np.concatenate(all_points, axis=0)
-    print(f"\nTotal: {all_points.shape[0]:,} points")
+    flush_buffer()                       # fold any remaining buffered frames
+    pcd = running                        # already voxel-downsampled incrementally
+    print(f"\nTotal after incremental voxel downsample: {len(pcd.points):,} points")
+    if len(pcd.points) == 0:
+        print("[ERROR] empty cloud — nothing projected.")
+        sys.exit(1)
+    print("  (with RGB colour)" if pcd.has_colors() else "  (no colour)")
 
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(all_points) 
-    pcd.colors = o3d.utility.Vector3dVector(np.concatenate(all_colors, axis=0))
-    print("  (with RGB colour)")
-
-    pcd = pcd.voxel_down_sample(voxel_size=VOXEL_SIZE)
     pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=SOR_NB_NEIGHBORS, std_ratio=SOR_STD_RATIO)
     # pcd, _ = pcd.remove_radius_outlier(nb_points=5, radius=0.10)
 
