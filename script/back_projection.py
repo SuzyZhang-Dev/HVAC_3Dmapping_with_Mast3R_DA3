@@ -485,7 +485,7 @@ def main():
         geoms = [pcd] if mesh_out is None else [mesh_out]
         o3d.visualization.draw_geometries(geoms, window_name="Dense Reconstruction")
 
-    print(f"\nNext step:\n  python script/evaluate_quality.py --exp_dir {args.exp_dir}")
+    print(f"\nNext step:\n  python script/diagnostics/evaluate_quality.py --exp_dir {args.exp_dir}")
 
 
 if __name__ == "__main__":

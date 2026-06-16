@@ -12,9 +12,9 @@ Supports two modes:
     automatically get more frames.
 
 Usage:
-    python script/extract_frames_from_video.py --exp_dir data/experiments/exp_001
-    python script/extract_frames_from_video.py --exp_dir data/experiments/exp_001 --fps 3
-    python script/extract_frames_from_video.py --exp_dir data/experiments/exp_001 --adaptive
+    python script/video_feed/extract_frames_from_video.py --exp_dir data/experiments/exp_001
+    python script/video_feed/extract_frames_from_video.py --exp_dir data/experiments/exp_001 --fps 3
+    python script/video_feed/extract_frames_from_video.py --exp_dir data/experiments/exp_001 --adaptive
 """
 
 import argparse
@@ -26,7 +26,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exp_config import (load_config, get_paths, validate_config,
                         get_frame_dir, cfg_float, cfg_int, print_config)
 

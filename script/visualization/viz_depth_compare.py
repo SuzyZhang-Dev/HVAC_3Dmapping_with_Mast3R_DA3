@@ -8,8 +8,8 @@ Output: <frame_dir>/compare_stereo_da3.png   containing:
   [mono_left] [stereo depth] [DA3 depth] [stereo holes (where DA3 fills in)]
 
 Usage:
-  python script/viz_depth_compare.py --exp_dir <exp> --frame 4
-  python script/viz_depth_compare.py --exp_dir <exp> --all
+  python script/visualization/viz_depth_compare.py --exp_dir <exp> --frame 4
+  python script/visualization/viz_depth_compare.py --exp_dir <exp> --all
 """
 
 import argparse
@@ -18,7 +18,7 @@ import numpy as np
 import cv2
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exp_config import get_paths, list_frame_dirs
 
 

@@ -8,7 +8,7 @@ conf_da3.npy / depth_da3.png beside each image -- enough for the reliability map
 (S1 conf + a depth) without running MASt3R.
 
 Usage (conda activate da3):
-  KMP_DUPLICATE_LIB_OK=TRUE python script/da3_single.py \
+  KMP_DUPLICATE_LIB_OK=TRUE python script/diagnostics/da3_single.py \
     --frame_dirs A/frames/frame_000136 B/frames/frame_000074 \
     [--model DA3-LARGE] [--image mono_left.jpg]
 """

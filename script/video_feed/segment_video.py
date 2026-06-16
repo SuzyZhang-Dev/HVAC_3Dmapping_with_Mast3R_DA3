@@ -9,13 +9,13 @@ An operator watches the video and marks cut points using mm:ss timestamps.
 Adjacent segments should share 5-10 seconds of overlap.
 
 Usage:
-    python script/segment_video.py \\
+    python script/video_feed/segment_video.py \\
         --video ~/videos/pipe_2min.mp4 \\
         --segments "0:00-0:35, 0:30-1:15, 1:10-2:00, 1:55-2:40" \\
         --note "Building A, 4-inch duct, second floor"
 
     # Custom session name:
-    python script/segment_video.py \\
+    python script/video_feed/segment_video.py \\
         --video ~/videos/pipe_2min.mp4 \\
         --segments "0:00-0:35, 0:30-1:15" \\
         --session_name pipe_A
@@ -399,15 +399,15 @@ def main():
         exp = seg["exp_id"]
         d = seg["exp_dir"]
         print(f"  # --- {seg['segment_dir']} ({seg['time_range']}) ---")
-        print(f"  python script/extract_frames_from_video.py --exp_dir {d} --adaptive")
+        print(f"  python script/video_feed/extract_frames_from_video.py --exp_dir {d} --adaptive")
         print(f"  python script/extract_poses_mast3r.py      --exp_dir {d}")
         print(f"  python script/generate_depth_da3.py        --exp_dir {d}")
         print(f"  python script/back_projection.py           --exp_dir {d}")
-        print(f"  python script/evaluate_quality.py          --exp_dir {d}")
+        print(f"  python script/diagnostics/evaluate_quality.py          --exp_dir {d}")
         print()
 
     print(f"  # --- Stitch all segments ---")
-    print(f"  python script/stitch_pointclouds_video.py --session_dir {session_dir}")
+    print(f"  python script/video_feed/stitch_pointclouds_video.py --session_dir {session_dir}")
     print(f"{'='*60}")
 
 

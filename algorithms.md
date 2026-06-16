@@ -56,7 +56,7 @@ Greedy: start at 0, repeatedly add `find_cut_point(target = pos + segment_frames
 
 ---
 
-## Track A0 — Video segmentation ([segment_video.py](script/segment_video.py))
+## Track A0 — Video segmentation ([segment_video.py](script/video_feed/segment_video.py))
 
 - Parses `"mm:ss-mm:ss"` strings → `(start, end)` seconds.
 - Validates pairwise overlap `≥ min_overlap` (default 5 s).
@@ -64,7 +64,7 @@ Greedy: start at 0, repeatedly add `find_cut_point(target = pos + segment_frames
 
 ---
 
-## Track A1 — Adaptive frame extraction ([extract_frames_from_video.py](script/extract_frames_from_video.py))
+## Track A1 — Adaptive frame extraction ([extract_frames_from_video.py](script/video_feed/extract_frames_from_video.py))
 
 ### Sharpness score
 **Laplacian variance**: `score = var(cv2.Laplacian(gray, CV_64F))`. Used to drop motion-blurred frames; project default threshold 1.0.
@@ -108,7 +108,7 @@ Merges a list `--force_frames idx,idx,…` into existing `frame_map.json`, dedup
 
 ---
 
-## Track C2 — Pose quality ([evaluate_quality.py](script/evaluate_quality.py))
+## Track C2 — Pose quality ([evaluate_quality.py](script/diagnostics/evaluate_quality.py))
 
 ### Per-step metrics
 ```
@@ -131,7 +131,7 @@ GOOD (0 fails) / WARN (1–2) / FAIL (≥3) over `pose_check_result` and `depth_
 
 ---
 
-## Track C2+ — Re-extraction suggestion ([suggest_reextract.py](script/suggest_reextract.py))
+## Track C2+ — Re-extraction suggestion ([suggest_reextract.py](script/video_feed/suggest_reextract.py))
 
 For each consecutive pair flagged by the same step/rot formulas above, finds the gap between their original video indices (`gap = orig_j − orig_i`) and emits up to `insert_n` evenly spaced indices:
 ```
@@ -266,7 +266,7 @@ Implements the deduplication + percentile-band lstsq used by both `evaluate_qual
 
 ---
 
-## Step D1 — Sequential stitch ([stitch_pointclouds_video.py](script/stitch_pointclouds_video.py))
+## Step D1 — Sequential stitch ([stitch_pointclouds_video.py](script/video_feed/stitch_pointclouds_video.py))
 
 ### Pipeline per adjacent pair `(i, j)`
 1. **Voxel downsample** both clouds (`reg_voxel`, default 0.05 m).

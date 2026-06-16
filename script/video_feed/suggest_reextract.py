@@ -12,7 +12,7 @@ Prerequisites:
   3. evaluate_quality.py must have been run (produces quality_report.txt)
 
 Usage:
-    python script/suggest_reextract.py --exp_dir data/experiments/exp_014
+    python script/video_feed/suggest_reextract.py --exp_dir data/experiments/exp_014
 
 Options:
     --max_step   Float — step threshold in metres (default: 0.5)
@@ -26,7 +26,7 @@ import sys
 import numpy as np
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exp_config import load_config, get_paths, print_config
 
 
@@ -150,14 +150,14 @@ def main():
         print(f"\n{'='*60}")
         print(f"  SUGGESTED COMMAND")
         print(f"{'='*60}")
-        print(f"\n  python script/extract_frames_from_video.py \\")
+        print(f"\n  python script/video_feed/extract_frames_from_video.py \\")
         print(f"    --exp_dir {args.exp_dir} \\")
         print(f"    --force_frames {force_str}")
         print()
         print(f"  Then re-run MASt3R and evaluate:")
         print(f"    python script/extract_poses_mast3r.py --exp_dir {args.exp_dir}")
-        print(f"    python script/evaluate_quality.py     --exp_dir {args.exp_dir}")
-        print(f"    python script/suggest_reextract.py    --exp_dir {args.exp_dir}")
+        print(f"    python script/diagnostics/evaluate_quality.py     --exp_dir {args.exp_dir}")
+        print(f"    python script/video_feed/suggest_reextract.py    --exp_dir {args.exp_dir}")
         print()
 
         # Also write to a file for scripting

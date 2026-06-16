@@ -86,7 +86,7 @@ Watch the video, mark cut points in `mm:ss` format.
 ```bash
 conda activate mast3r
 
-python script/segment_video.py \
+python script/video_feed/segment_video.py \
   --video ~/videos/pipe_2min.mp4 \
   --segments "0:00-0:35, 0:27-1:05, 0:57-1:40, 1:32-2:00" \
   --note "Building A, 4-inch duct"
@@ -99,7 +99,7 @@ python script/segment_video.py \
 ## Step A1 — Frame Extraction (per segment)
 
 ```bash
-python script/extract_frames_from_video.py \
+python script/video_feed/extract_frames_from_video.py \
   --exp_dir <EXP> \
   --adaptive
 ```
@@ -242,7 +242,7 @@ python script/extract_poses_mast3r.py --exp_dir <EXP>
 ## Step C2 — Pose Quality Check
 
 ```bash
-python script/evaluate_quality.py --exp_dir <EXP>
+python script/diagnostics/evaluate_quality.py --exp_dir <EXP>
 ```
 
 **Check:** Open `<EXP>/eval/pose_trajectory.png`.
@@ -254,7 +254,7 @@ python script/evaluate_quality.py --exp_dir <EXP>
 | Small oscillations, no big jumps | Run `suggest_reextract.py --max_step 0.2 --max_rot 15` |
 
 ```bash
-python script/suggest_reextract.py --exp_dir <EXP>
+python script/video_feed/suggest_reextract.py --exp_dir <EXP>
 ```
 
 Then **Track A** re-runs `extract_frames_from_video.py --force_frames …`. **Track B** instead re-cuts in `segment_oakd.py` (frames already exist) or accepts the result if turns are unavoidable.
@@ -359,7 +359,7 @@ For one-way sweeps where adjacent segments overlap on the tail/head only.
 ```bash
 conda activate mast3r
 
-python script/stitch_pointclouds_video.py \
+python script/video_feed/stitch_pointclouds_video.py \
   --session_dir data/sessions/session_<timestamp> \
   --voxel_size 0.05
 ```

@@ -152,7 +152,7 @@ def create_experiment(exp_id: str, project_root: Path,
 
 Next steps:
   1. Extract frames: NNN = experiment id
-     python script/extract_frames_from_video.py --exp_dir data/experiments/exp_NNN --fps n
+     python script/video_feed/extract_frames_from_video.py --exp_dir data/experiments/exp_NNN --fps n
 
   2. Run MASt3R:
      python script/extract_poses_mast3r.py  --exp_dir data/experiments/exp_NNN
@@ -167,7 +167,7 @@ Next steps:
      (edit paths to point to {exp_id})
 
   5. Evaluate:
-     python script/evaluate_quality.py \\
+     python script/diagnostics/evaluate_quality.py \\
        --exp_dir data/experiments/{exp_id}
 {'='*55}
 """)

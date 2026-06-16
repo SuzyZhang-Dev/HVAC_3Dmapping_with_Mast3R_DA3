@@ -27,8 +27,8 @@ Algorithm:
   4. Optional: voxel downsample to reduce redundancy in overlap zones.
 
 Usage:
-    python script/stitch_pointclouds_video.py --session_dir <path_to_session>
-    python script/stitch_pointclouds_video.py --segments seg0/exp_xxx seg1/exp_xxx seg2/exp_xxx
+    python script/video_feed/stitch_pointclouds_video.py --session_dir <path_to_session>
+    python script/video_feed/stitch_pointclouds_video.py --segments seg0/exp_xxx seg1/exp_xxx seg2/exp_xxx
 
 Options:
     --session_dir     Path to session_<ts> directory containing segments.json

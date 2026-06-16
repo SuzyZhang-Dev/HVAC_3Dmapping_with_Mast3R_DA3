@@ -11,9 +11,9 @@ Each frustum:
   - Colour = frame index (viridis gradient: early=purple, late=yellow)
 
 Usage:
-    python script/visualize_frustums.py --exp_dir data/experiments/exp_001
-    python script/visualize_frustums.py --exp_dir <dir> --show_trajectory
-    python script/visualize_frustums.py --exp_dir <dir> --frustum_scale 0.08
+    python script/visualization/visualize_frustums.py --exp_dir data/experiments/exp_001
+    python script/visualization/visualize_frustums.py --exp_dir <dir> --show_trajectory
+    python script/visualization/visualize_frustums.py --exp_dir <dir> --frustum_scale 0.08
 """
 
 import argparse
@@ -23,7 +23,7 @@ import open3d as o3d
 import matplotlib.cm as cm
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exp_config import get_paths
 
 

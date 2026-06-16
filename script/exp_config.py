@@ -105,7 +105,7 @@ def load_config(exp_dir):
     if not config_path.exists():
         raise FileNotFoundError(
             f"config.txt not found in {exp_dir}\n"
-            f"Run:  python script/new_experiment.py"
+            f"Run:  python script/video_feed/new_experiment.py"
         )
 
     cfg = dict(DEFAULTS)

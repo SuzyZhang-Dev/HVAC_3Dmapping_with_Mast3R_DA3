@@ -11,7 +11,7 @@ Two checks:
 Results are written back to config.txt automatically.
 
 Usage:
-    python script/evaluate_quality.py --exp_dir data/experiments/exp_001
+    python script/diagnostics/evaluate_quality.py --exp_dir data/experiments/exp_001
 """
 
 import argparse
@@ -23,7 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exp_config import (load_config, get_paths, validate_config,
                         list_frame_dirs, cfg_str, update_config, print_config)
 from geometry_utils import project_sparse_to_depth, scale_shift_align
