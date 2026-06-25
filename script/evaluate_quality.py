@@ -11,7 +11,7 @@ Two checks:
 Results are written back to config.txt automatically.
 
 Usage:
-    python script/diagnostics/evaluate_quality.py --exp_dir data/experiments/exp_001
+    python script/evaluate_quality.py --exp_dir <exp_dir>
 """
 
 import argparse

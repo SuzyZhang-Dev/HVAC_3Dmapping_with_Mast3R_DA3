@@ -317,8 +317,8 @@ def main():
     print(f"    {n_frames} × depth_da3.npy   (float32, metric depth in metres)")
     print(f"    {n_frames} × conf_da3.npy    (float32, confidence)")
     print(f"    {n_frames} × depth_da3.png   (uint8 preview)")
-    print(f"\nNext step:")
-    print(f"  python script/back_projection.py --exp_dir {args.exp_dir}")
+    print(f"\nNext step(for stereo camera capture):")
+    print(f"  python script/fuse_stereo_da3.py --exp_dir {args.exp_dir}")
 
 
 if __name__ == "__main__":

@@ -7,30 +7,20 @@ MASt3R's `sparse_ga.py` has 3 tiny guarded hooks that call into this module:
   - after init:    `if my_imu and my_imu.ENABLED: my_imu.init_quats(quats, mst)`
   - in loss loop:  `if my_imu and my_imu.ENABLED: loss += my_imu.rot_prior(quats, mst)`
 
-WHY: at a duct turn, consecutive frames lose co-visibility (textureless grazing
-walls) -> visual matching fails -> MASt3R over-rotates (we measured 90deg turn
-reconstructed as 307deg). The IMU gyro measures that rotation accurately. This
-module feeds the IMU relative rotation into the optimizer:
+This module feeds the IMU relative rotation into the optimizer:
   (A) init_quats : initialize each MST-edge relative rotation from the IMU
   (B) rot_prior  : a soft penalty keeping relative rotations near the IMU value
 
-MASt3R parameterizes poses as per-MST-edge RELATIVE rotations (`quats[j]` =
-rotation of cam_j w.r.t. its MST parent cam_i). The IMU gives relative rotations
-directly, so the mapping is 1:1 -- no "inverse kinematic chain" needed.
+MASt3R parameterizes poses as per-MST-edge RELATIVE rotations (`quats[j]` = rotation of cam_j w.r.t. its MST parent cam_i). 
+The IMU gives relative rotations directly, so the mapping is 1:1 -- no "inverse kinematic chain" needed.
 
 ENABLE (no code edits to the pipeline needed -- pure env vars):
-  MY_IMU=1  MY_IMU_EXP=/path/to/seg_000/exp_YYYYMMDD_HHMMSS  MY_IMU_W=5 \
+  MY_IMU=1  MY_IMU_EXP=/path/to/seg_000/exp_YYYYMMDD_HHMMSS  MY_IMU_W=20 \
   [MY_IMU_RIC=/path/to/R_ic.npy] [MY_IMU_INIT_ONLY=1] [MY_IMU_TRANSPOSE=1] \
       python script/extract_poses_mast3r.py --exp_dir <same exp_dir>
 
-YOU MUST PROVIDE  R_IC  (IMU-body -> camera rotation, 3x3). Identity is a
-placeholder and will give WRONG results. Get it from the OAK-D factory calib
-(depthai getCameraExtrinsics IMU<->CAM_B) and save as a 3x3 .npy, point
-MY_IMU_RIC at it (or edit R_IC below).
-
-VALIDATE FIRST on a CLEAN segment (e.g. 104217 turn) with MY_IMU_INIT_ONLY=1:
-the result should still reproduce (~ -90deg, not break). Use validate() to check
-the IMU-vs-pose convention; if inverted, set MY_IMU_TRANSPOSE=1.
+YOU MUST PROVIDE  R_IC  (IMU-body -> camera rotation, 3x3). Identity is a placeholder and will give WRONG results. 
+Get it from the OAK-D factory calib(depthai getCameraExtrinsics IMU<->CAM_B) and save as a 3x3 .npy, point MY_IMU_RIC at it (or edit R_IC below).
 """
 import os
 import json
@@ -153,8 +143,10 @@ def rot_prior(quats, mst):
 
 # ----- offline convention check (run before enabling) --------------------------
 def validate(exp_dir, poses_npy):
-    """Compare net IMU yaw to a reference poses.npy heading; reports if you should
-    set MY_IMU_TRANSPOSE. Run on a CLEAN segment that already reconstructed OK."""
+    """
+    Compare net IMU yaw to a reference poses.npy heading; reports if you should set MY_IMU_TRANSPOSE. 
+    Run on a CLEAN segment that already reconstructed OK.
+    """
     Rwc = _build_orientations(exp_dir)
     P = np.load(poses_npy)
     R = P[:, :3, :3]

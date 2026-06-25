@@ -33,14 +33,11 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp_dir", required=True)
     parser.add_argument("--loop_closure", action="store_true",
-                        help="Inject loop-closure pairs between head/tail frames "
-                             "(use when capture path returns to start orientation).")
+                        help="Inject loop-closure pairs between head/tail frames (use when capture path returns to start orientation).")
     parser.add_argument("--loop_window", type=int, default=3,
-                        help="Number of head and tail frames to cross-pair when "
-                             "--loop_closure is set (default: 3).")
+                        help="Number of head and tail frames to cross-pair when --loop_closure is set (default: 3).")
     parser.add_argument("--loop_pairs", type=str, default=None,
-                        help="Explicit loop-closure pairs, comma-separated 'a-b' "
-                             "frame indices (overrides --loop_window).")
+                        help="Explicit loop-closure pairs, comma-separated 'a-b' frame indices (overrides --loop_window).")
     args = parser.parse_args()
 
     cfg   = load_config(args.exp_dir)
@@ -238,8 +235,7 @@ def main():
         print(f"\n[optional] Sparse point cloud skipped: {e}")
 
     print(f"\nNext step:")
-    print(f"  conda activate da3")
-    print(f"  KMP_DUPLICATE_LIB_OK=TRUE python script/generate_depth_da3.py --exp_dir {args.exp_dir}")
+    print(f"  python script/align_gravity.py --exp_dir {args.exp_dir}")
 
 
 if __name__ == "__main__":

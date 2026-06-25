@@ -1,20 +1,18 @@
 #!/usr/bin/env python3
 """
-seam_markers.py -- bake "stitch seam" markers into a segment's cloud for MANUAL
-================================================================================
-stitching (no machine alignment). For one segment it adds, as colored points:
-  - ENTRANCE seam (GREEN): a duct cross-section PLANE at the FIRST camera pose,
-    plus a viewing frustum showing the camera's forward direction.
+seam_markers.py -- bake "stitch seam" markers into a segment's cloud for MANUAL stitching (no machine alignment). For one segment it adds, as colored points:
+  - ENTRANCE seam (GREEN): a duct cross-section PLANE at the FIRST camera pose, plus a viewing frustum showing the camera's forward direction.
   - EXIT seam (RED): same at the LAST camera pose.
 
-Stitch workflow (CloudCompare/Blender): load segment A and segment B together,
-drag B so A's RED exit plane meets B's GREEN entrance plane, frustums pointing the
-same way. Poses are gravity-aligned (Z up), so you only adjust yaw + translation.
+Stitch workflow (CloudCompare/Blender): 
+load segment A and segment B together,
+drag B so A's RED exit plane meets B's GREEN entrance plane, 
+frustums pointing thesame way. 
+Poses are gravity-aligned (Z up), so you only adjust yaw + translation.
 
-The seam plane is the DUCT CROSS-SECTION (normal = local travel direction; spans
-horizontal width x vertical height). It is centred at the boundary camera, which is
-the most reliable point of the cloud (the camera was physically there), NOT the
-extrapolated cloud front.
+The seam plane is the DUCT CROSS-SECTION (normal = local travel direction; spans horizontal width x vertical height). 
+It is centred at the boundary camera, which is the most reliable point of the cloud (the camera was physically there), 
+NOT the extrapolated cloud front.
 
 Usage:
   python seam_markers.py --exp_dir <seg>/exp_*  [--width 0.8 --height 0.3]

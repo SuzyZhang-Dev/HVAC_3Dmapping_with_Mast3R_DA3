@@ -47,13 +47,10 @@ def load_ply_xyz(path):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--exp_dir", required=True, help="seg_*/exp_* directory")
-    ap.add_argument("--poses", default="poses_metric.npy",
-                    help="poses file under mast3r_output/ (default poses_metric.npy)")
-    ap.add_argument("--cloud", default="final_output/dense_pointcloud.ply",
-                    help="point cloud path relative to exp_dir")
+    ap.add_argument("--poses", default="poses_metric.npy",help="poses file under mast3r_output/ (default poses_metric.npy)")
+    ap.add_argument("--cloud", default="final_output/dense_pointcloud.ply", help="point cloud path relative to exp_dir")
     ap.add_argument("--max_pts", type=int, default=60000, help="cloud points to plot")
     ap.add_argument("--out", default=None, help="output png (default figures/<exp>_pose_vs_cloud.png)")
     ap.add_argument("--title", default=None)

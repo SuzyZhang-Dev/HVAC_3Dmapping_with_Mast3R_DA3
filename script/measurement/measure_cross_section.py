@@ -107,23 +107,16 @@ def auto_axes(xyz):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ply", required=True, help="dense_pointcloud.ply path")
-    ap.add_argument("--slab", type=float, default=0.3,
-                    help="forward slab thickness (m), default 0.3")
+    ap.add_argument("--slab", type=float, default=0.3, help="forward slab thickness (m), default 0.3")
     ap.add_argument("--forward", default="auto", choices=["auto", "x", "y", "z"])
     ap.add_argument("--width", default="auto", choices=["auto", "x", "y", "z"])
     ap.add_argument("--up", default="auto", choices=["auto", "x", "y", "z"])
-    ap.add_argument("--min_pts", type=int, default=200,
-                    help="skip slabs with fewer points")
-    ap.add_argument("--corr", type=float, default=0.88,
-                    help="grazing correction factor for width (look-down-axis "
-                         "captures only); calibrated on session_20260601_141432")
-    ap.add_argument("--true_w", type=float, default=None,
-                    help="optional ground-truth width (m) to print error")
-    ap.add_argument("--true_h", type=float, default=None,
-                    help="optional ground-truth height (m) to print error")
+    ap.add_argument("--min_pts", type=int, default=200, help="skip slabs with fewer points")
+    ap.add_argument("--corr", type=float, default=0.88, help="grazing correction factor for width (look-down-axis captures only); calibrated on session_20260601_141432")
+    ap.add_argument("--true_w", type=float, default=None, help="optional ground-truth width (m) to print error")
+    ap.add_argument("--true_h", type=float, default=None, help="optional ground-truth height (m) to print error")
     args = ap.parse_args()
 
     xyz = load_ply_xyz(args.ply)
@@ -139,8 +132,7 @@ def main():
           f"width={names[width]} (span {span[width]:.2f}m)  "
           f"up={names[up]} (span {span[up]:.2f}m)")
     if len({forward, width, up}) != 3:
-        print("  WARNING: axis assignment is degenerate; pass --forward/--width/--up "
-              "explicitly.")
+        print("  WARNING: axis assignment is degenerate; pass --forward/--width/--up explicitly.")
 
     F, W, U = xyz[:, forward], xyz[:, width], xyz[:, up]
     f0, f1 = np.percentile(F, 2), np.percentile(F, 98)
@@ -176,8 +168,7 @@ def main():
     print(f"  HEIGHT                : {H:.3f} m   [reliable]")
     print(f"  WIDTH  density-peak   : {W_peak:.3f} m")
     print(f"  WIDTH  p5-95          : {W_p595:.3f} m")
-    print(f"  WIDTH  grazing-corr   : {W_peak * args.corr:.3f} m   "
-          f"(x{args.corr}; look-down-axis captures only)")
+    print(f"  WIDTH  grazing-corr   : {W_peak * args.corr:.3f} m (x{args.corr}; look-down-axis captures only)")
     print("  NOTE: width is biased HIGH by horizontal-baseline grazing flare on")
     print("        the side walls; height (floor/ceiling) is unaffected.")
     if args.true_w:

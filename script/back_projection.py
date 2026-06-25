@@ -10,7 +10,7 @@ Intrinsics strategy — follows depth_source (intrinsics must match depth produc
   depth_source=fused   → OAK-D calibrated intrinsics                   (Scene D, future)
 
 Usage:
-    python script/back_projection.py --exp_dir data/experiments/exp_001
+    python script/back_projection.py --exp_dir <exp_dir>
 """
 
 import argparse
@@ -486,6 +486,8 @@ def main():
         o3d.visualization.draw_geometries(geoms, window_name="Dense Reconstruction")
 
     print(f"\nNext step:\n  python script/diagnostics/evaluate_quality.py --exp_dir {args.exp_dir}")
+    print(f"If the final dense cloudpoint is satisfied and stitching is needed,")
+    print(f"run script/stitch_multiway --session_dir <session_dir(not exp_dir)> or \n python stitch_seam.py --a <segA>/exp_* --b <segB>/exp_* [--out merged.ply] ")
 
 
 if __name__ == "__main__":

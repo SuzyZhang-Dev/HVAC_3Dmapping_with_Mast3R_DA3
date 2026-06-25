@@ -25,12 +25,6 @@ DEFAULTS = {
 
     # Source strategy
     "input_source"            : "video",   # video / oakd
-    # Default changed 2026-05-20: fused = per-frame affine-fit of DA3 to
-    # stereo. Stereo alone is noisy and full of holes on metallic HVAC
-    # surfaces; DA3 alone has good shape but per-segment scale drifts.
-    # Fused gets DA3's smooth coverage + stereo's metric calibration.
-    # Requires fuse_stereo_da3.py to have been run on the segment first
-    # (creates depth_fused.npy per frame).
     "depth_source"            : "fused",      # da3 / stereo / fused
 
     # Frame extraction
@@ -42,7 +36,7 @@ DEFAULTS = {
     # MASt3R
     "mast3r_image_size"       : "512",
     "mast3r_optim_level"      : "refine+depth",
-    "mast3r_scenegraph"       : "swin-16", #swin-8 or swin-12
+    "mast3r_scenegraph"       : "swin-8", # options: swin-16, swin-12
     "mast3r_lr1"              : "0.07",
     "mast3r_niter1"           : "300",
     "mast3r_lr2"              : "0.01",
@@ -52,22 +46,8 @@ DEFAULTS = {
     "mast3r_matching_conf_thr" : "0.0",
 
     # DA3
-    "da3_model"               : "DA3-LARGE",
+    "da3_model"               : "DA3-LARGE", 
 
-    # Back-Projection
-    # backproj:
-    # depth_range: [0.5, 4.0]
-    # valid_filter:
-    #     window: 5
-    #     ratio_threshold: 0.8
-    # outlier_filter:
-    #     window: 7
-    #     deviation: 0.3
-    # post_processing:
-    #     sor: {enabled: true, nb_neighbors: 20, std_ratio: 2.5}
-    #     radius: {enabled: false, nb_points: 10, radius: 0.10}
-
-    # Results (auto-written by scripts)
     "mast3r_pose_time_sec"    : "",   # running time
     "pose_check_result"       : "",
     "depth_scale_result"      : "",
@@ -201,10 +181,8 @@ def get_frame_depth(exp_dir, frame_idx: int, depth_source: str) -> Path:
 def list_frame_dirs(exp_dir, apply_warmup_skip: bool = True) -> list:
     """Sorted list of frame_NNNNNN directories.
 
-    If config.txt sets warmup_skip_frames=N (>0), the first N entries are
-    filtered out to drop oakd stereo warmup frames. Pass
-    apply_warmup_skip=False to bypass (e.g. for preview sheets that should
-    show every captured frame).
+    If config.txt sets warmup_skip_frames=N (>0), the first N entries are filtered out to drop oakd stereo warmup frames. 
+    Pass apply_warmup_skip=False to bypass (e.g. for preview sheets that should show every captured frame).
     """
     frames_dir = Path(exp_dir) / "frames"
     if not frames_dir.exists():
@@ -238,8 +216,7 @@ def validate_config(cfg: dict, step: str):
                if not cfg.get(f, "").strip()]
     if missing:
         raise ValueError(
-            f"config.txt missing required fields for '{step}': "
-            + ", ".join(missing)
+            f"config.txt missing required fields for '{step}': " + ", ".join(missing)
         )
     for field in ["scene_type", "lighting", "note"]:
         if not cfg.get(field, "").strip():

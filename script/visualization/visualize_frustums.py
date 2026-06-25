@@ -65,25 +65,13 @@ def make_frustum(pose_c2w, scale=0.15, aspect=4/3):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exp_dir", required=True)
-    ap.add_argument("--frustum_scale", type=float, default=0.15,
-                    help="Frustum size in metres (default 0.15)")
-    ap.add_argument("--show_trajectory", action="store_true",
-                    help="Draw a red line connecting consecutive camera centres")
-    ap.add_argument("--cloud", choices=["dense", "sparse"], default="dense",
-                    help="Which point cloud to load as background (default: dense)")
-    ap.add_argument("--pose", choices=["auto", "metric", "aligned", "raw"], default="auto",
-                    help="Which pose file to use. 'auto' picks the most processed available "
-                         "(metric > aligned > raw) so visualization matches the dense cloud.")
-    ap.add_argument("--ghost", action="store_true",
-                    help="Add a second 'ghost' copy of the trajectory floating above the "
-                         "ceiling, so the frustums are visible from a top-down view "
-                         "without removing the cloud.")
-    ap.add_argument("--ghost_offset", type=float, default=0.5,
-                    help="Vertical offset (m) of the ghost trajectory above the ceiling "
-                         "(default 0.5).")
-    ap.add_argument("--invert_ghost", action="store_true",
-                    help="Place the ghost trajectory in the -Z direction instead of +Z "
-                         "(use if gravity alignment was inverted for this session).")
+    ap.add_argument("--frustum_scale", type=float, default=0.15,help="Frustum size in metres (default 0.15)")
+    ap.add_argument("--show_trajectory", action="store_true",help="Draw a red line connecting consecutive camera centres")
+    ap.add_argument("--cloud", choices=["dense", "sparse"], default="dense",help="Which point cloud to load as background (default: dense)")
+    ap.add_argument("--pose", choices=["auto", "metric", "aligned", "raw"], default="auto",help="Which pose file to use. 'auto' picks the most processed available (metric > aligned > raw) so visualization matches the dense cloud.")
+    ap.add_argument("--ghost", action="store_true", help="Add a second 'ghost' copy of the trajectory floating above the ceiling, so the frustums are visible from a top-down view without removing the cloud.")
+    ap.add_argument("--ghost_offset", type=float, default=0.5,help="Vertical offset (m) of the ghost trajectory above the ceiling (default 0.5).")
+    ap.add_argument("--invert_ghost", action="store_true",help="Place the ghost trajectory in the -Z direction instead of +Z (use if gravity alignment was inverted for this session).")
     args = ap.parse_args()
 
     paths = get_paths(args.exp_dir)
@@ -147,9 +135,8 @@ def main():
         geoms.append(traj)
 
     # ── Optional ghost trajectory (floating above ceiling) ────────────────────
-    # Duplicates the frustums + trajectory and translates them upward by
-    # (ceiling_Z + ghost_offset) so they hover above the cloud and are visible
-    # from a top-down view, while the original copy stays inside the corridor.
+    # Duplicates the frustums + trajectory and translates them upward by (ceiling_Z + ghost_offset) 
+    # so they hover above the cloud and are visible from a top-down view, while the original copy stays inside the corridor.
     if args.ghost:
         cloud_pts = np.asarray(pcd.points)
         if args.invert_ghost:
@@ -190,9 +177,8 @@ def main():
     print("Opening Open3D viewer (Z-up convention)...")
     print("  Hotkeys: R = reset view, P = screenshot, mouse-drag = rotate")
 
-    # Pass up / front / lookat directly so the initial view is Z-up.
-    # (Without these, Open3D defaults to Y-up, which makes our Z-aligned
-    #  data appear sideways.)
+    # Pass up / front / lookat directly so the initial view is Z-up.    
+    # (Without these, Open3D defaults to Y-up, which makes our Z-aligned data appear sideways.)
     cloud_center = np.asarray(pcd.points).mean(axis=0).tolist()
     o3d.visualization.draw_geometries(
         geoms,

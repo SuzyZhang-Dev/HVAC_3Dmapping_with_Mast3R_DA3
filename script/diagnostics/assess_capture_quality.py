@@ -2,11 +2,10 @@
 """
 assess_capture_quality.py
 =========================
-Evaluate the quality of a raw OAK-D capture BEFORE running the reconstruction
-pipeline, so bad captures can be caught/compared early. Reports the same items
+Evaluate the quality of a raw OAK-D capture BEFORE running the reconstruction pipeline, so bad captures can be caught/compared early. Reports the same items
 used in manual review:
 
-  * frame count, config metadata completeness
+  * frame count, config metadata completeness 
   * motion-trigger breakdown (time / gyro / static_block)
   * static blocks  -> needed for clean GRAVITY ALIGNMENT (0 = problem)
   * U-turn / turn detection from the IMU yaw window

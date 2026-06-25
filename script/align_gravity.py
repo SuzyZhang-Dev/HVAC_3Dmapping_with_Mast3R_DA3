@@ -14,7 +14,7 @@ Outputs (written to <exp_dir>/mast3r_output/):
   - gravity_alignment.json   (metadata: g_world, R_align, static frames)
 
 Usage:
-  python script/align_gravity.py --exp_dir data/experiments/exp_001
+  python script/align_gravity.py --exp_dir <exp_dir>
 """
 
 import argparse
@@ -37,9 +37,8 @@ from exp_config import get_paths, list_frame_dirs
 #   3. DEFAULT_BOARD_CONFIG_PATH    auto-loaded if it exists (OAK-D Lite default)
 #   4. identity                      fallback if no source available
 #
-# Step 3 was added so the OAK-D Lite case "just works" without having to
-# remember --board_config on every run. Set DEFAULT_BOARD_CONFIG_PATH to a
-# different file if you swap to other hardware.
+# Step 3 was added so the OAK-D Lite case "just works" without having to remember --board_config on every run. 
+# Set DEFAULT_BOARD_CONFIG_PATH to a different file if you swap to other hardware.
 DEFAULT_R_IMU_TO_CAM     = np.eye(3)
 DEFAULT_BOARD_CONFIG_PATH = (
     Path(__file__).resolve().parent / "jetson" / "OAK-D-LITE.json"
@@ -89,11 +88,8 @@ def parse_imu_json(imu_path):
 def detect_static_block_frames(frame_dirs):
     """Frames flagged `static_block: true` in their imu.json (plan J).
 
-    Written during capture by the MotionState detector, which requires BOTH
-    gyro magnitude below threshold AND acceleration-norm std below threshold
-    sustained for ≥2 s. That is, these are truly stationary samples, free of
-    the linear-motion contamination that pollutes the gyro-only heuristic
-    when the operator is walking smoothly.
+    Written during capture by the MotionState detector, which requires BOTH gyro magnitude below threshold AND acceleration-norm std 
+    below threshold sustained for ≥2 s. That is, these are truly stationary samples, free of the linear-motion contamination that pollutes the gyro-only heuristic when the operator is walking smoothly.
 
     Returns an empty list for legacy captures that don't have the field.
     """
@@ -114,12 +110,10 @@ def detect_static_block_frames(frame_dirs):
 def detect_static_frames_gyro(frame_dirs, motion_thr_deg):
     """Legacy: frames whose per-frame gyro angular delta is below threshold.
 
-    `gyro_integrated_deg` in imu.json is cumulative since capture start, so
-    raw values grow unboundedly. We use the delta between consecutive frames
-    as the instantaneous motion estimate. Frame 0 is excluded (no baseline).
+    `gyro_integrated_deg` in imu.json is cumulative since capture start, so raw values grow unboundedly. 
+    We use the delta between consecutive frames as the instantaneous motion estimate. Frame 0 is excluded (no baseline).
 
-    Catches frames where the operator wasn't ROTATING, but happily includes
-    smoothly-walking frames whose linear accel pollutes the gravity median.
+    Catches frames where the operator wasn't ROTATING, but happily includes smoothly-walking frames whose linear accel pollutes the gravity median. 
     Used as the fallback when static_block:true frames aren't available.
     """
     static = []
@@ -145,13 +139,10 @@ def detect_static_frames(frame_dirs, motion_thr_deg, prefer_static_blocks=True):
     """Pick the highest-quality static frame set available for gravity fit.
 
     Priority:
-      1. static_block:true frames (plan J) — gyro + accel-std verified during
-         capture; cleanest IMU samples.
-      2. Gyro-only fallback — for legacy captures or when too few static-block
-         frames exist (<3).
+      1. static_block:true frames (plan J) — gyro + accel-std verified during capture; cleanest IMU samples.
+      2. Gyro-only fallback — for legacy captures or when too few static-block frames exist (<3).
 
-    Prints a one-line diagnostic comparing the two pools so the operator can
-    see how many gyro-only samples would have been "polluted" walking frames.
+    Prints a one-line diagnostic comparing the two pools so the operator can see how many gyro-only samples would have been "polluted" walking frames.
     """
     block_frames = detect_static_block_frames(frame_dirs)
     gyro_frames  = detect_static_frames_gyro(frame_dirs, motion_thr_deg)
@@ -231,34 +222,24 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exp_dir", required=True)
     parser.add_argument("--motion_threshold_deg", type=float, default=1.0,
-                        help="Per-frame gyro integrated rotation below this "
-                             "counts as static (default 1.0°)")
+                        help="Per-frame gyro integrated rotation below this counts as static (default 1.0°)")
     parser.add_argument("--imu_to_cam", type=str, default=None,
-                        help="9 comma-separated numbers, row-major 3x3. "
-                             "Default: identity.")
+                        help="9 comma-separated numbers, row-major 3x3. Default: identity.")
     parser.add_argument("--board_config", type=str, default=None,
-                        help="Path to OAK-D board config JSON "
-                             "(e.g. OAK-D-LITE.json). Overrides --imu_to_cam.")
+                        help="Path to OAK-D board config JSON (e.g. OAK-D-LITE.json). Overrides --imu_to_cam.")
     parser.add_argument("--imu_sensor", type=str, default="BMI",
-                        help="Sensor key in board_config imuExtrinsics "
-                             "(BMI or BNO). OAK-D Lite uses BMI270.")
+                        help="Sensor key in board_config imuExtrinsics (BMI or BNO). OAK-D Lite uses BMI270.")
     parser.add_argument("--z_up", action="store_true", default=True,
-                        help="Align world so Z points up (default). "
-                             "Gravity aligned to (0,0,-1).")
+                        help="Align world so Z points up (default). Gravity aligned to (0,0,-1).")
     parser.add_argument("--no_static_blocks", action="store_true",
-                        help="Disable plan-J preference for `static_block: "
-                             "true` frames. Falls back to gyro-only static "
-                             "detection (the legacy behaviour). Useful for "
-                             "old captures or for A/B testing.")
+                        help="Disable plan-J preference for `static_block: true` frames. Falls back to gyro-only static detection (the legacy behaviour). Useful for old captures or for A/B testing.")
     args = parser.parse_args()
 
     paths = get_paths(args.exp_dir)
     mast3r_dir = paths["mast3r_dir"]
 
-    # IMU → camera rotation. See DEFAULT_BOARD_CONFIG_PATH at top of file
-    # for resolution order. Auto-loading from the project's checked-in
-    # OAK-D Lite board JSON means new captures get correct IMU extrinsics
-    # without remembering --board_config every time.
+    # IMU → camera rotation. See DEFAULT_BOARD_CONFIG_PATH at top of file for resolution order. 
+    # Auto-loading from the project's checked-in OAK-D Lite board JSON means new captures get correct IMU extrinsics without remembering --board_config every time.
     if args.board_config:
         R_imu_to_cam, to_cam = load_imu_to_cam_from_board(
             args.board_config, args.imu_sensor)
@@ -311,8 +292,7 @@ def main():
     accel_world_unit = estimate_gravity_world(
         frame_dirs, poses, static, R_imu_to_cam)
 
-    # Accel points UP (opposite to gravity). To align world so Z is up,
-    # rotate accel direction to (0, 0, +1).
+    # Accel points UP (opposite to gravity). To align world so Z is up, rotate accel direction to (0, 0, +1).
     target_up = np.array([0.0, 0.0, 1.0])
     R_align   = rotation_align_vectors(accel_world_unit, target_up)
     gravity_world_after = R_align @ (-accel_world_unit * 9.81)
@@ -355,8 +335,10 @@ def main():
         json.dump(meta, f, indent=2)
     print(f"Saved → {mast3r_dir / 'gravity_alignment.json'}")
 
-    print("\nNext: update back_projection.py to optionally load "
-          "poses_aligned.npy and sparse_pointcloud_aligned.ply")
+    print(f"\nNext step:")
+    print(f"  conda activate da3")
+    print(f"  KMP_DUPLICATE_LIB_OK=TRUE")
+    print(f"  python script/generate_depth_da3.py --exp_dir {args.exp_dir}")
 
 
 if __name__ == "__main__":
