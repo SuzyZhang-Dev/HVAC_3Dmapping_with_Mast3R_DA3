@@ -80,9 +80,14 @@ RUN pip install -e third_party/da3
 
 # ── MASt3R checkpoint (baked in, ~2.6 GB) ────────────────────────────────────
 # DA3 weights are pulled from Hugging Face on first use (needs network at run).
+# INCLUDE_CHECKPOINT=0 skips the download (useful for a fast CI build-check); the
+# checkpoint can then be mounted or downloaded at run time instead.
+ARG INCLUDE_CHECKPOINT=1
 RUN mkdir -p third_party/mast3r/checkpoints \
-    && wget -q ${MAST3R_CKPT_URL} \
-       -O third_party/mast3r/checkpoints/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth
+    && if [ "$INCLUDE_CHECKPOINT" = "1" ]; then \
+         wget -q ${MAST3R_CKPT_URL} \
+           -O third_party/mast3r/checkpoints/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth ; \
+       else echo "INCLUDE_CHECKPOINT=0 — skipping MASt3R checkpoint download" ; fi
 
 # ── This repository's code ───────────────────────────────────────────────────
 # Copied last so edits here don't invalidate the dependency layers above.
