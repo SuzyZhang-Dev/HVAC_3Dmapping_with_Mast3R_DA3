@@ -4,7 +4,7 @@ Turn duct-inspection capture from an OAK-D Lite (stereo + IMU, carried on a Jets
 a metric, gravity-aligned, stitched 3D point cloud of the duct interior, then measure
 cross-sections and bends from it.
 
-Built at the IML / AIoT Garage, Metropolia University.
+Built at the AIoT Garage, Metropolia University of Applied Sciences with IML-ILMASTOINTIMITTAUS LIND OY.
 
 ## Pipeline at a glance
 
