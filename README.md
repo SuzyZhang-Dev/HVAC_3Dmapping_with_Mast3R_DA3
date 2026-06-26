@@ -76,8 +76,9 @@ checkouts):
   installing, apply `docker/mast3r-imu-prior.patch` to it to enable the IMU rotation prior
   (see [`script/my_imu.py`](script/my_imu.py)).
 - **Depth Anything 3** — [ByteDance-Seed/Depth-Anything-3](https://github.com/ByteDance-Seed/Depth-Anything-3)
-  `@ 9b0c3d4` → the `da3` environment (DA3 depth only; prefix runs with
-  `KMP_DUPLICATE_LIB_OK=TRUE` on macOS).
+  `@ 2c21ea8` → the `da3` environment (DA3 depth only; prefix runs with
+  `KMP_DUPLICATE_LIB_OK=TRUE` on macOS). We drop `xformers` from its `pyproject.toml`
+  (installed separately / problematic on macOS); see `docker/da3-no-xformers.patch`.
 
 The two environments are kept separate because MASt3R and DA3 pin conflicting torch/numpy
 versions. Jetson-side capture uses its own `.venv`; see `pipeline.md`.

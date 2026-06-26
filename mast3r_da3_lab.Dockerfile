@@ -26,7 +26,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # Pinned dependency versions (the commits this project was validated against)
 ARG MAST3R_COMMIT=f5209af
-ARG DA3_COMMIT=9b0c3d4
+ARG DA3_COMMIT=2c21ea8
 ARG MAST3R_CKPT_URL=https://download.europe.naverlabs.com/ComputerVision/MASt3R/MASt3R_ViTLarge_BaseDecoder_512_catmlpdpt_metric.pth
 
 # System dependencies
@@ -49,9 +49,12 @@ COPY docker/mast3r-imu-prior.patch /tmp/mast3r-imu-prior.patch
 RUN git -C third_party/mast3r apply /tmp/mast3r-imu-prior.patch \
     && grep -q "Path-3 IMU rotation-prior hook" third_party/mast3r/mast3r/cloud_opt/sparse_ga.py
 
-# DA3 (unmodified upstream)
+# DA3 — pinned upstream + a one-line dependency tweak (drop xformers from pyproject;
+# it is installed separately below).
 RUN git clone https://github.com/ByteDance-Seed/Depth-Anything-3.git third_party/da3 \
     && git -C third_party/da3 checkout ${DA3_COMMIT}
+COPY docker/da3-no-xformers.patch /tmp/da3-no-xformers.patch
+RUN git -C third_party/da3 apply /tmp/da3-no-xformers.patch
 
 # ── Python dependencies ──────────────────────────────────────────────────────
 # torch ships in the base image; filter it (and a few CUDA pkgs) out of the
