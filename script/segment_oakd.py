@@ -21,7 +21,7 @@ Usage:
     # Step 2a: manual cut
     python script/segment_oakd.py --exp_dir data/experiments/exp_001 --cuts "0,68,135,203"
 
-    # Step 2b: fully automatic
+    # Step 2b: fixed cut
     python script/segment_oakd.py --exp_dir data/experiments/exp_001 --segment_frames 70
 """
 

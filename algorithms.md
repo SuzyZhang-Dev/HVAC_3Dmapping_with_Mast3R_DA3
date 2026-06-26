@@ -6,7 +6,10 @@ Notation: `K` = 3×3 intrinsics, `T_c2w` = 4×4 camera→world pose, `R, t` = it
 
 ---
 
-## Track B0–B1 — OAK-D capture ([jetson/capture_save2jetson.py](script/jetson/capture_save2jetson.py))
+<br>
+
+# Step 1: Frames capture
+## OAK-D capture ([jetson/capture_save2jetson.py](script/jetson/capture_save2jetson.py))
 
 ### Hardware-synced multi-stream pipeline (DepthAI)
 - `dai.node.StereoDepth` with **DENSITY** preset, `LeftRightCheck=True`, `Subpixel=True`, post-filters off.
@@ -24,7 +27,7 @@ uturn_window  ⟵ append (t, dθ);   pop entries older than UTURN_WINDOW_S = 5s
 ```
 
 ### Save trigger (adaptive frame rate)
-A frame is saved iff **either**
+A frame is saved if **either**
 - `now − last_saved ≥ 1 / save_fps` (time gap), **or**
 - `max(|gyro_accum|) ≥ gyro_threshold` (motion gap, default 5°)
 
@@ -39,7 +42,7 @@ Reads `getCameraIntrinsics(CAM_B, depth_w, depth_h)` from on-board calibration a
 
 ---
 
-## Track B3 — OAK-D segmentation ([segment_oakd.py](script/jetson/../segment_oakd.py))
+## OAK-D segmentation ([segment_oakd.py](script/jetson/../segment_oakd.py))
 
 ### IMU calmness score
 ```
@@ -56,59 +59,11 @@ Greedy: start at 0, repeatedly add `find_cut_point(target = pos + segment_frames
 
 ---
 
-## Track A0 — Video segmentation ([segment_video.py](script/video_feed/segment_video.py))
+<br>
 
-- Parses `"mm:ss-mm:ss"` strings → `(start, end)` seconds.
-- Validates pairwise overlap `≥ min_overlap` (default 5 s).
-- FFmpeg re-encode trim: `-ss <start> -i video -t <dur> -c:v libx264 -preset fast -crf 18` (frame-accurate).
+# STEP 2: Pose Generation and Estimation
 
----
-
-## Track A1 — Adaptive frame extraction ([extract_frames_from_video.py](script/video_feed/extract_frames_from_video.py))
-
-### Sharpness score
-**Laplacian variance**: `score = var(cv2.Laplacian(gray, CV_64F))`. Used to drop motion-blurred frames; project default threshold 1.0.
-
-### Adaptive V1 — greedy ORB walk
-- **Detector**: ORB, 1000 features. **Matcher**: BFMatcher(`NORM_HAMMING`, `crossCheck=True`).
-- Candidate pool sampled at 8 fps from the source video.
-- Always keep frame 0; emit a new frame when **either**
-  - `n_matches < min_matches` (default 80) — feature overlap too low, or
-  - `time_gap ≥ max_gap = max(2.0, duration / max_frames × 3)`.
-- Skip frames with blur `< 0.3 × threshold` unless gap constraint forces.
-
-### Adaptive V2 — two-pass budget allocation
-1. **Classify**: ~1-s windows; window is "turn" if `mean(matches) < 1.5 × min_matches`, else "straight". Merge same-type neighbors.
-2. **Allocate** budget proportionally:
-   ```
-   weight(seg) = n_candidates · (1 / max(avg_matches, 1))
-   ```
-   each segment ≥ 2 frames, total = `max_frames`.
-3. Within a segment: ORB-greedy walk (relaxed blur filter for turns).
-
-### Forced-frame mode (Step C2 reintroduction)
-Merges a list `--force_frames idx,idx,…` into existing `frame_map.json`, dedupes by `orig_idx`, re-numbers contiguously.
-
----
-
-## Track C1 — MASt3R pose estimation ([extract_poses_mast3r.py](script/extract_poses_mast3r.py))
-
-### Wrapper math
-1. **Image pairing**: scenegraph string (default `"swin-8"`) → list of `(i, j)` index pairs.
-   - For OAK-D captures with `uturn_event` in `imu.json`, the wrapper additionally injects cross-pairs within ±4 frames of the event so MASt3R sees both directions of the turn.
-   - Optional explicit head↔tail loop pairs for closed-loop walks.
-2. **Inference**: forward through `AsymmetricMASt3R` (ViT-Large encoder + asymmetric decoders).
-3. **Sparse global alignment** (`mast3r.cloud_opt.sparse_ga.sparse_global_alignment`): two-stage **Levenberg–Marquardt** — coarse @ `lr1`/`niter1`, refine @ `lr2`/`niter2` (defaults 0.07/300, 0.01/300), with `optim_level ∈ {coarse, refine, refine+depth}`.
-
-### Outputs (under `mast3r_output/`)
-- `poses.npy` `[N,4,4]` (c2w, SE(3))
-- `focals.npy` `[N]`, `principal_points.npy` `[N,2]`
-- `mast3r_img_shape.npy` (H, W of the resized image used at inference — needed to scale K back later)
-- `sparse_pointcloud.ply` (confidence-filtered 3-D points + colors)
-
----
-
-## Track C2 — Pose quality ([evaluate_quality.py](script/diagnostics/evaluate_quality.py))
+## Pose quality ([evaluate_quality.py](script/diagnostics/evaluate_quality.py))
 
 ### Per-step metrics
 ```
@@ -131,22 +86,13 @@ GOOD (0 fails) / WARN (1–2) / FAIL (≥3) over `pose_check_result` and `depth_
 
 ---
 
-## Track C2+ — Re-extraction suggestion ([suggest_reextract.py](script/video_feed/suggest_reextract.py))
-
-For each consecutive pair flagged by the same step/rot formulas above, finds the gap between their original video indices (`gap = orig_j − orig_i`) and emits up to `insert_n` evenly spaced indices:
-```
-positions = [orig_i + step · (k+1) for k in range(min(insert_n, gap−1))]
-```
-Filters duplicates and writes a ready-to-run `extract_frames_from_video.py --force_frames …` command.
-
----
-
-## Track C3 — Gravity alignment ([align_gravity.py](script/align_gravity.py))
+## Gravity alignment ([align_gravity.py](script/align_gravity.py))
 
 ### Static-frame detector
 For consecutive frames with parsed `gyro_integrated_deg`:
 ```
-Δaccum = max(|accum_i − accum_{i−1}|);   static if Δaccum < motion_threshold_deg (default 1°)
+Δaccum = max(|accum_i − accum_{i−1}|);  
+static if Δaccum < motion_threshold_deg (default 1°)
 ```
 (uses **delta** because `gyro_integrated_deg` is cumulative since capture start, so absolute values grow unbounded.)
 
@@ -174,7 +120,10 @@ Antipodal case (`s ≈ 0, c < 0`): explicit 180° flip about an orthogonal axis.
 
 ---
 
-## Track C4 — DA3 depth ([generate_depth_da3.py](script/generate_depth_da3.py))
+<br>
+
+# Step 3: Depth estimation
+## DA3 depth ([generate_depth_da3.py](script/generate_depth_da3.py))
 
 ### Wrapper math
 - Loads `DepthAnything3` (one of `DA3-SMALL/BASE/LARGE` checkpoints).
@@ -185,13 +134,13 @@ Antipodal case (`s ≈ 0, c < 0`): explicit 180° flip about an orthogonal axis.
 
 ---
 
-## Track C4f — Stereo + DA3 fusion ([fuse_stereo_da3.py](script/fuse_stereo_da3.py))
+## Stereo + DA3 fusion ([fuse_stereo_da3.py](script/fuse_stereo_da3.py))
 
 ### Stereo validity mask
 ```
 valid = (depth ∈ [min_d, max_d]) & finite(depth)
 ratio = uniform_filter(valid.float, size = nbhd_window)   # box filter, default 5
-valid &= ratio > nbhd_thr                                  # default 0.7 → ≥70% of neighborhood valid
+valid &= ratio > nbhd_thr   # default 0.7 → ≥70% of neighborhood valid
 ```
 
 ### Robust affine fit DA3 → stereo
@@ -202,16 +151,18 @@ Per frame, on overlap pixels `(da3_m, stereo_m)`:
 
 ### Composition
 ```
-da3_aligned       = a · da3_m + b
-fused             = stereo_m  where stereo_valid
-                    a·da3 + b where ¬stereo_valid ∧ da3_valid
-                    0          elsewhere
+da3_aligned = a · da3_m + b
+fused = stereo_m         where stereo_valid
+        a·da3 + b        where ¬stereo_valid ∧ da3_valid
+        0                elsewhere
 ```
 Per-frame stats (`scale_a`, `shift_b`, residual median, fill %) saved to `fusion_report.json`.
 
 ---
 
-## Track C5 — Back-projection ([back_projection.py](script/back_projection.py))
+<br>
+
+# Step 4: Back-projection ([back_projection.py](script/back_projection.py))
 
 ### Intrinsics selection
 | `depth_source` | Intrinsics |
@@ -253,7 +204,7 @@ Concatenated across frames, per-pixel RGB attached.
 
 ---
 
-## Track C — shared helpers ([geometry_utils.py](script/geometry_utils.py))
+## shared helpers ([geometry_utils.py](script/geometry_utils.py))
 
 ### `project_sparse_to_depth(pts_world, K, T_c2w, H, W)`
 1. `T_w2c = inv(T_c2w)`; transform `pts_world` to camera frame.
@@ -266,27 +217,44 @@ Implements the deduplication + percentile-band lstsq used by both `evaluate_qual
 
 ---
 
-## Step D1 — Sequential stitch ([stitch_pointclouds_video.py](script/video_feed/stitch_pointclouds_video.py))
+<br>
 
-### Pipeline per adjacent pair `(i, j)`
-1. **Voxel downsample** both clouds (`reg_voxel`, default 0.05 m).
-2. **Normals**: `KDTreeSearchParamHybrid(radius = 2·voxel, max_nn = 30)`.
-3. **FPFH features**: `radius = 5·voxel, max_nn = 100`.
-4. **RANSAC global registration** (`registration_ransac_based_on_feature_matching`, mutual filter, `with_scaling=False`):
-   - `max_correspondence_distance = 2·voxel`
-   - Checkers: `EdgeLength(0.9)`, `Distance(2·voxel)`
-   - Criteria: 100 k iterations, 0.999 confidence
-5. Optional **pose-based init** from MASt3R poses on the overlap window (centroid of `pose_i ∘ inv(pose_j)`, scale-aware).
-6. **Point-to-Point ICP** refinement (resists axial sliding on cylindrical pipes), `max_corr = 8·voxel`, ≤200 iters.
+# Step 5: Stitching
 
-### Two-stage scale recovery
-1. **Stage 1 (bbox)**: ratio of source/target axis-aligned bounding-box diagonals; clamped to `[0.2, 5.0]`.
-2. **Stage 2 (Umeyama-style refinement)**: NN correspondences after bbox prescale, median-distance inlier filter (`d < 3·median`), refit; clamped to `[0.5, 2.0]`.
-3. `total_scale = bbox_scale × refine_scale`.
+Two stitchers for two settings. **Seam stitch** is the method for ducts: the walls are textureless and specular, so feature-based registration has little to lock onto, but the per-segment poses are gravity-aligned (Z up) and metric (shared scale), which fixes pitch/roll and scale and leaves only a yaw rotation plus a translation between adjacent segments — and the boundary cameras pin both directly, with no reliance on wall features. **Multiway stitch** (next section) is the method for ordinary, well-textured scenes: it registers segments by matching geometric features across all pairs and optimises a pose graph, which also absorbs loops, U-turns, and revisits.
+
+## Seam stitch ([stitch_seam.py](script/stitch_seam.py), [seam_markers.py](script/seam_markers.py))
+
+Snap segment B's **entrance** camera onto segment A's **exit** camera, using a gravity-constrained rigid transform (yaw about Z + translation; no pitch, roll, or scale). A and B must be adjacent (B's first frame follows A's last) and both gravity-aligned + metric. The anchor is the boundary **camera centre**, not the extrapolated cloud front, because the camera was physically there and is the most reliable point in the cloud.
+
+### Boundary heading (`local_forward`)
+Horizontal travel direction at a segment boundary, averaged over the last/first `tail` frames (default 4) of camera centres `C`:
+```
+d = C[idx] − C[idx − tail]        # exit  (sign = +1, idx = last)
+d = C[idx + tail] − C[idx]        # entrance (sign = −1, idx = 0)
+d_z = 0                            # project onto horizontal plane (duct axis)
+f   = d / ‖d‖                      # unit heading
+```
+
+### Yaw + translation solve
+With A's exit centre/heading `(c_A, f_A)` and B's entrance centre/heading `(c_B, f_B)`:
+```
+θ = atan2(f_A.y, f_A.x) − atan2(f_B.y, f_B.x)   # yaw aligning B's heading onto A's
+R = Rz(θ)                                        # rotation about gravity (Z) only
+t = c_A − R · c_B                                # snap B's entrance onto A's exit
+T_B→A = [R | t]
+```
+B's cloud is transformed `P' = R · P + t` and concatenated with A's. The result is a **starting point** for manual stitching — nudge afterwards if the seam needs it.
+
+### Manual-refinement markers (`seam_markers.py`)
+For visual alignment in CloudCompare/Blender, `seam_markers.py` bakes coloured points into a segment's cloud at its boundary cameras: a **GREEN** entrance and **RED** exit, each a duct **cross-section plane** (normal = local heading, spanning width × height) plus a forward frustum. Stitch workflow: load A and B together, drag B so A's RED exit plane meets B's GREEN entrance plane with frustums co-directed; because Z is up, only yaw + translation need adjusting. `stitch_seam.py` reuses the same `local_forward` / `make_seam` helpers and writes the seam markers into the merged cloud so the joined boundary cameras (which should coincide) are visible.
+
+### Outputs
+`merged_seam.ply` (A tinted blue + B tinted orange + seam markers) and `merged_seam_T_BtoA.npy` (the 4×4 transform applied to B).
 
 ---
 
-## Step D2 — Multiway stitch ([stitch_multiway.py](script/stitch_multiway.py))
+## Multiway stitch ([stitch_multiway.py](script/stitch_multiway.py))
 
 ### Umeyama alignment (closed-form Sim(3))
 For matched point sets `src, tgt`:
@@ -341,3 +309,68 @@ Asymmetric encoder–decoder (ViT-Large encoder, two decoders) predicts **per-pi
 
 ### Depth Anything 3 — *Depth Anything 3 (DA3)* (DepthAnything Team, 2025)
 Plain DINO-style ViT backbone — *no* task-specific head architecture. The key idea is the **depth-ray representation**: each pixel emits `(depth, ray-angle)`, which lets the same network do monocular depth, multi-view depth, pose-conditioned depth, and pose estimation by changing only what is fed in / out. When camera poses (and optionally intrinsics) are supplied, DA3 fuses depth-rays across views internally, giving frame-to-frame consistent metric depth without any hand-designed multi-view module. Outputs: depth in metres + per-pixel confidence. We feed it MASt3R poses + OAK-D intrinsics (when available) to keep its scale anchored.
+
+
+
+---
+
+<br>
+
+# Optional — Video-Source Path (Preliminary Work)
+
+The early phase of the project used ordinary video footage (phone or off-the-shelf camera) as the input source, before the OAK-D + Jetson rig was adopted. That path was later set aside, because video alone gives neither metric stereo depth nor an IMU prior, but the logic below is kept as a record of the preliminary work and remains usable as an option for footage that has no stereo or IMU. The per-segment pose, depth, and back-projection stages (Steps 2 to 4 above) are shared; only the frame sourcing and the final stitch differ.
+
+## Adaptive frame extraction ([extract_frames_from_video.py](script/video_feed/extract_frames_from_video.py))
+
+### Sharpness score
+**Laplacian variance**: `score = var(cv2.Laplacian(gray, CV_64F))`. Used to drop motion-blurred frames; project default threshold 1.0.
+
+### Adaptive V1 — greedy ORB walk
+- **Detector**: ORB, 1000 features. **Matcher**: BFMatcher(`NORM_HAMMING`, `crossCheck=True`).
+- Candidate pool sampled at 8 fps from the source video.
+- Always keep frame 0; emit a new frame when **either**
+  - `n_matches < min_matches` (default 80) — feature overlap too low, or
+  - `time_gap ≥ max_gap = max(2.0, duration / max_frames × 3)`.
+- Skip frames with blur `< 0.3 × threshold` unless gap constraint forces.
+
+### Adaptive V2 — two-pass budget allocation
+1. **Classify**: ~1-s windows; window is "turn" if `mean(matches) < 1.5 × min_matches`, else "straight". Merge same-type neighbors.
+2. **Allocate** budget proportionally:
+   ```
+   weight(seg) = n_candidates · (1 / max(avg_matches, 1))
+   ```
+   each segment ≥ 2 frames, total = `max_frames`.
+3. Within a segment: ORB-greedy walk (relaxed blur filter for turns).
+
+### Forced-frame mode (Step C2 reintroduction)
+Merges a list `--force_frames idx,idx,…` into existing `frame_map.json`, dedupes by `orig_idx`, re-numbers contiguously.
+
+---
+
+## Re-extraction suggestion ([suggest_reextract.py](script/video_feed/suggest_reextract.py))
+
+For each consecutive pair flagged by the same step/rot formulas above, finds the gap between their original video indices (`gap = orig_j − orig_i`) and emits up to `insert_n` evenly spaced indices:
+```
+positions = [orig_i + step · (k+1) for k in range(min(insert_n, gap−1))]
+```
+Filters duplicates and writes a ready-to-run `extract_frames_from_video.py --force_frames …` command.
+
+---
+
+## Sequential stitch ([stitch_pointclouds_video.py](script/video_feed/stitch_pointclouds_video.py))
+
+### Pipeline per adjacent pair `(i, j)`
+1. **Voxel downsample** both clouds (`reg_voxel`, default 0.05 m).
+2. **Normals**: `KDTreeSearchParamHybrid(radius = 2·voxel, max_nn = 30)`.
+3. **FPFH features**: `radius = 5·voxel, max_nn = 100`.
+4. **RANSAC global registration** (`registration_ransac_based_on_feature_matching`, mutual filter, `with_scaling=False`):
+   - `max_correspondence_distance = 2·voxel`
+   - Checkers: `EdgeLength(0.9)`, `Distance(2·voxel)`
+   - Criteria: 100 k iterations, 0.999 confidence
+5. Optional **pose-based init** from MASt3R poses on the overlap window (centroid of `pose_i ∘ inv(pose_j)`, scale-aware).
+6. **Point-to-Point ICP** refinement (resists axial sliding on cylindrical pipes), `max_corr = 8·voxel`, ≤200 iters.
+
+### Two-stage scale recovery
+1. **Stage 1 (bbox)**: ratio of source/target axis-aligned bounding-box diagonals; clamped to `[0.2, 5.0]`.
+2. **Stage 2 (Umeyama-style refinement)**: NN correspondences after bbox prescale, median-distance inlier filter (`d < 3·median`), refit; clamped to `[0.5, 2.0]`.
+3. `total_scale = bbox_scale × refine_scale`.

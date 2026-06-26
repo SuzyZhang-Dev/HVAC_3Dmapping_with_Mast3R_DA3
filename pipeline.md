@@ -2,12 +2,12 @@
 
 End-to-end guide for turning duct-inspection data into stitched 3D point clouds.
 
-The pipeline supports **two capture sources**:
+The pipeline supports **two capture sources**. **OAK-D (Track A) is the primary path.** The video path (Track B) was the project's preliminary work and is kept as an option for footage that has no stereo or IMU.
 
-| Source | Input | Depth | When to use |
+| Source | Input | Depth | Role |
 |---|---|---|---|
-| **Video** (Track A) | A single video file | DA3 (mono) | Phone or off-the-shelf camera, post-recorded |
-| **OAK-D** (Track B) | Jetson + OAK-D Lite live capture | Stereo (metric) + DA3 + fused | On-site capture, metric scale, IMU-aware |
+| **OAK-D** (Track A) | Jetson + OAK-D Lite live capture | Stereo (metric) + DA3 + fused | Primary — on-site capture, metric scale, IMU-aware |
+| **Video** (Track B) | A single video file | DA3 (mono) | Preliminary — phone or off-the-shelf camera, no stereo/IMU |
 
 > After the source-specific steps the two tracks converge on the same per-segment processing (MASt3R → depth → back-projection → stitch).
 
@@ -70,51 +70,9 @@ data/sessions/session_<timestamp>/
 
 ---
 
-# Track A — Video Source
+# Track A — OAK-D + Jetson Source
 
-## Step A0 — Video Segmentation
-
-Watch the video, mark cut points in `mm:ss` format.
-
-**Guidelines:**
-- Each segment: 20–30 seconds
-- Overlap between adjacent segments: 5–10 seconds (recommend 8s)
-- Place cut points at locations with visible features (bends, joints, brackets)
-- Keep turns in the middle of a segment, not at edges
-- Each segment should produce ~40–60 frames after adaptive extraction
-
-```bash
-conda activate mast3r
-
-python script/video_feed/segment_video.py \
-  --video ~/videos/pipe_2min.mp4 \
-  --segments "0:00-0:35, 0:27-1:05, 0:57-1:40, 1:32-2:00" \
-  --note "Building A, 4-inch duct"
-```
-
-**Output:** `data/sessions/session_<timestamp>/` with trimmed videos and exp directories.
-
-**Check:** Open each trimmed video to confirm cut points are correct.
-
-## Step A1 — Frame Extraction (per segment)
-
-```bash
-python script/video_feed/extract_frames_from_video.py \
-  --exp_dir <EXP> \
-  --adaptive
-```
-
-**Check:** Open `<EXP>/frames/_preview.jpg` contact sheet. Verify frames cover the full segment without large gaps.
-
-If pose check (Step C2) later flags jumps, re-run with `--force_frames <comma-separated indices>` based on `suggest_reextract.py` output.
-
-→ continue with **Track C** below.
-
----
-
-# Track B — OAK-D + Jetson Source
-
-## Step B0 — Jetson Capture API (one-time setup)
+## Step A0 — Jetson Capture API (one-time setup)
 
 The Jetson runs a FastAPI service (`script/jetson/main.py`) that wraps `capture_save2jetson.py` and serves a mobile-friendly web UI on port 8000. Setup is documented in the header of `script/jetson/oakd-capture-api.service`. Summary:
 
@@ -142,9 +100,17 @@ sudo systemctl status oakd-capture-api
 journalctl -u oakd-capture-api -f
 ```
 
-## Step B1 — Capture on site
+## Step A1 — Capture on site
 
 Connect a phone/laptop to the Jetson hotspot and open `http://10.42.0.1:8000` (HTTP Basic auth from `.env`).
+
+> **Sync the clock first — once per power-on.** This unit has no network card, so the Jetson cannot reach an NTP server and its system clock is wrong after every boot. Capture folders are named `exp_<YYYYMMDD_HHMMSS>` and the **Experiments** panel ("last capture" times) both read from this clock, so the names and listed times are meaningless until it is set. After each power-on, before capturing, push the current time from the connected phone/laptop over SSH:
+>
+> ```bash
+> ssh iml@10.42.0.1 "sudo date -s @$(date -u +%s)"
+> ```
+>
+> `date -u +%s` runs on the client and sends its UTC epoch; `date -s @…` sets the Jetson to it. The board has no battery-backed RTC, so the time is not retained — repeat after every power cycle.
 
 Frontend controls:
 
@@ -170,7 +136,7 @@ The status panel shows live frame count, queue depth, disk free, and the latest 
 
 **Check:** open the latest preview in the UI; the session summary printed at end shows max left↔depth (<1 ms) and left↔rgb (<10 ms) sync.
 
-## Step B2 — Pull data off Jetson
+## Step A2 — Pull data off Jetson
 
 Use **FileZilla** (SFTP) to copy `/home/iml/oakd_capture/exp_<TS>/` from the Jetson to `data/experiments/exp_<TS>/` on the workstation:
 
@@ -188,7 +154,7 @@ rsync -avh --progress \
 
 Then fill in `scene_type` / `lighting` (and `duct_diameter_mm` if known) in `config.txt`.
 
-## Step B3 — Segment the capture
+## Step A3 — Segment the capture
 
 OAK-D captures are typically a single long sweep; split into MASt3R-friendly segments without re-extracting frames (the script hardlinks frame dirs into the session layout).
 
@@ -221,7 +187,51 @@ python script/segment_oakd.py \
   --overlap_frames 5
 ```
 
-**Output:** `data/sessions/session_<timestamp>/seg_NNN/exp_<TS>/` with hardlinked frames + `segments.json` manifest. Frames are not re-extracted — the OAK-D capture already saved them at `save_fps`. Skip Step A1 entirely.
+**Output:** `data/sessions/session_<timestamp>/seg_NNN/exp_<TS>/` with hardlinked frames + `segments.json` manifest. Frames are not re-extracted — the OAK-D capture already saved them at `save_fps`, so there is no separate frame-extraction step.
+
+→ continue with **Track C** below.
+
+---
+
+# Track B — Video Source (Preliminary)
+
+> This track is the project's preliminary, video-only path. It has no stereo depth and no IMU, so it cannot use gravity alignment, the metric scale step, fused depth, or seam stitching. Use it only for footage from an ordinary camera; for new captures prefer Track A (OAK-D).
+
+## Step B0 — Video Segmentation
+
+Watch the video, mark cut points in `mm:ss` format.
+
+**Guidelines:**
+- Each segment: 20–30 seconds
+- Overlap between adjacent segments: 5–10 seconds (recommend 8s)
+- Place cut points at locations with visible features (bends, joints, brackets)
+- Keep turns in the middle of a segment, not at edges
+- Each segment should produce ~40–60 frames after adaptive extraction
+
+```bash
+conda activate mast3r
+
+python script/video_feed/segment_video.py \
+  --video ~/videos/pipe_2min.mp4 \
+  --segments "0:00-0:35, 0:27-1:05, 0:57-1:40, 1:32-2:00" \
+  --note "Building A, 4-inch duct"
+```
+
+**Output:** `data/sessions/session_<timestamp>/` with trimmed videos and exp directories.
+
+**Check:** Open each trimmed video to confirm cut points are correct.
+
+## Step B1 — Frame Extraction (per segment)
+
+```bash
+python script/video_feed/extract_frames_from_video.py \
+  --exp_dir <EXP> \
+  --adaptive
+```
+
+**Check:** Open `<EXP>/frames/_preview.jpg` contact sheet. Verify frames cover the full segment without large gaps.
+
+If pose check (Step C2) later flags jumps, re-run with `--force_frames <comma-separated indices>` based on `suggest_reextract.py` output.
 
 → continue with **Track C** below.
 
@@ -257,11 +267,11 @@ python script/diagnostics/evaluate_quality.py --exp_dir <EXP>
 python script/video_feed/suggest_reextract.py --exp_dir <EXP>
 ```
 
-Then **Track A** re-runs `extract_frames_from_video.py --force_frames …`. **Track B** instead re-cuts in `segment_oakd.py` (frames already exist) or accepts the result if turns are unavoidable.
+Then **Track B** re-runs `extract_frames_from_video.py --force_frames …`. **Track A** instead re-cuts in `segment_oakd.py` (frames already exist) or accepts the result if turns are unavoidable.
 
 ## Step C3 — Gravity Alignment (OAK-D only)
 
-Required for metric, multiway-stitch-friendly output. Skipped on Track A (no IMU).
+Required for metric, multiway-stitch-friendly output. Skipped on Track B (no IMU).
 
 ```bash
 python script/align_gravity.py \
@@ -276,14 +286,7 @@ Detects static frames (per-frame gyro Δ < `--motion_threshold_deg`, default 1°
 
 ## Step C4 — Depth Estimation
 
-### Track A (video) — DA3 only
-```bash
-conda activate da3
-KMP_DUPLICATE_LIB_OK=TRUE python script/generate_depth_da3.py --exp_dir <EXP>
-```
-Set `depth_source : da3` in `config.txt`.
-
-### Track B (OAK-D) — pick one
+### Track A (OAK-D) — pick one
 | Mode | config.txt `depth_source` | Notes |
 |---|---|---|
 | Stereo only | `stereo` | Fastest. Metric. Has holes on textureless walls. |
@@ -305,16 +308,23 @@ Per-frame fit `DA3 → stereo` is `affine` (lstsq on the central 5–95 percenti
 
 **Check:** in `fusion_report.json`, scale `a` should be roughly stable across frames; residual median should be small (< ~0.1 m). Fill % shows how much of the image DA3 contributed beyond stereo.
 
+### Track B (video) — DA3 only
+```bash
+conda activate da3
+KMP_DUPLICATE_LIB_OK=TRUE python script/generate_depth_da3.py --exp_dir <EXP>
+```
+Set `depth_source : da3` in `config.txt`.
+
 ## Step C5 — Back-Projection
 
 ```bash
 conda activate mast3r
 
-# Track A
-python script/back_projection.py --exp_dir <EXP> --no_viewer
-
-# Track B (use gravity-aligned poses)
+# Track A (OAK-D — use gravity-aligned poses)
 python script/back_projection.py --exp_dir <EXP> --no_viewer --use_aligned
+
+# Track B (video)
+python script/back_projection.py --exp_dir <EXP> --no_viewer
 ```
 
 Intrinsics are auto-selected from `depth_source`:
@@ -350,21 +360,31 @@ python script/back_projection.py --exp_dir <EXP> --no_viewer \
 
 # Step D — Stitch Segments
 
-Two stitchers depending on the trajectory shape.
+Two stitchers, by setting. **Seam stitch** is the method for ducts: gravity-aligned and metric per-segment poses fix pitch, roll, and scale, leaving only a yaw rotation plus a translation between adjacent segments, which the boundary cameras pin directly with no reliance on the textureless walls. **Multiway** is the method for ordinary, well-textured scenes, and also absorbs loops, U-turns, and revisits via a feature-matched pose graph. (`stitch_pointclouds_video.py` from the preliminary video path remains as a legacy sequential stitcher, D3.)
 
-## D1 — Sequential (`stitch_pointclouds_video.py`)
+## D1 — Seam stitch (`stitch_seam.py`, `seam_markers.py`) — ducts
 
-For one-way sweeps where adjacent segments overlap on the tail/head only.
+Snaps segment B's **entrance** camera onto segment A's **exit** camera (yaw about Z + translation; no pitch, roll, or scale). A and B must be adjacent (B's first frame follows A's last) and both gravity-aligned + metric.
 
 ```bash
 conda activate mast3r
 
-python script/video_feed/stitch_pointclouds_video.py \
-  --session_dir data/sessions/session_<timestamp> \
-  --voxel_size 0.05
+python script/stitch_seam.py \
+  --a data/sessions/session_<TS>/seg_000/exp_<TS> \
+  --b data/sessions/session_<TS>/seg_001/exp_<TS>
 ```
 
-## D2 — Multiway (`stitch_multiway.py`) — recommended for Track B
+**Outputs:** `merged_seam.ply` (segment A tinted blue + B tinted orange + seam markers) and `merged_seam_T_BtoA.npy` (the 4×4 transform applied to B). This is a starting point; nudge B in CloudCompare if the seam needs it.
+
+Optional manual workflow — bake alignment markers into a single segment:
+
+```bash
+python script/seam_markers.py --exp_dir <seg>/exp_* --width 0.8 --height 0.3
+```
+
+adds a GREEN entrance plane and RED exit plane (duct cross-sections at the boundary cameras). Load two segments together and snap A's RED exit plane onto B's GREEN entrance plane; since Z is up, only yaw and translation need adjusting.
+
+## D2 — Multiway (`stitch_multiway.py`) — ordinary scenes, loops / U-turns
 
 Tries all N×N pairs, builds a pose graph (FPFH+RANSAC → ICP, with pose-based init for adjacent pairs), runs Levenberg–Marquardt global optimization. Handles loops, U-turns, revisits.
 
@@ -388,27 +408,40 @@ Adjacent pairs use `poses_metric.npy` (preferred) → `poses_aligned.npy` → `p
 | Segments aligned correctly | Done |
 | Misaligned | Increase overlap; lower `--fitness_threshold`; verify `align_gravity` succeeded on every segment; for ≥3 segments restore yaw-only projection in `compute_pose_based_init` |
 
+## D3 — Sequential (`stitch_pointclouds_video.py`) — legacy (video path)
+
+From the preliminary video path: one-way sweeps where adjacent segments overlap on the tail/head only. Superseded by seam stitch for ducts and multiway for general scenes.
+
+```bash
+conda activate mast3r
+
+python script/video_feed/stitch_pointclouds_video.py \
+  --session_dir data/sessions/session_<timestamp> \
+  --voxel_size 0.05
+```
+
 ---
 
 ## Quick Reference Table
 
 | Step | Script | Env | Track | Key Output |
 |------|--------|-----|---|------------|
-| B0 | `jetson/oakd-capture-api.service` | system | B | API on :8000 |
-| B1 | `jetson/main.py` (UI) / `jetson/capture_save2jetson.py` | system | B | `exp_<TS>/frames/...` |
-| A0 | `segment_video.py` | mast3r | A | session dir + trimmed videos |
-| A1 | `extract_frames_from_video.py --adaptive` | mast3r | A | `frames/` + `frame_map.json` |
-| B3 | `segment_oakd.py --preview_only` / `--cuts` | mast3r | B | session dir w/ hardlinked frames |
+| A0 | `jetson/oakd-capture-api.service` | system | A | API on :8000 |
+| A1 | `jetson/main.py` (UI) / `jetson/capture_save2jetson.py` | system | A | `exp_<TS>/frames/...` |
+| A3 | `segment_oakd.py --preview_only` / `--cuts` | mast3r | A | session dir w/ hardlinked frames |
+| B0 | `segment_video.py` | mast3r | B | session dir + trimmed videos |
+| B1 | `extract_frames_from_video.py --adaptive` | mast3r | B | `frames/` + `frame_map.json` |
 | C1 | `extract_poses_mast3r.py` | mast3r | A+B | `poses.npy`, `focals.npy` |
 | C2 | `evaluate_quality.py` | mast3r | A+B | `pose_trajectory.png` |
 | C2+ | `suggest_reextract.py` | mast3r | A+B | `--force_frames` command |
-| C3 | `align_gravity.py` | mast3r | B | `poses_aligned.npy`, `gravity_alignment.json` |
+| C3 | `align_gravity.py` | mast3r | A | `poses_aligned.npy`, `gravity_alignment.json` |
 | C4 | `generate_depth_da3.py` | da3 | A+B | `depth_da3.npy`, `conf_da3.npy` |
-| C4f | `fuse_stereo_da3.py` | mast3r | B (fused) | `depth_fused.npy`, `fusion_report.json` |
-| C5 | `back_projection.py` (`--use_aligned` for B) | mast3r | A+B | `dense_pointcloud.ply`, `poses_metric.npy` |
+| C4f | `fuse_stereo_da3.py` | mast3r | A (fused) | `depth_fused.npy`, `fusion_report.json` |
+| C5 | `back_projection.py` (`--use_aligned` for A) | mast3r | A+B | `dense_pointcloud.ply`, `poses_metric.npy` |
 | C5* | `back_projection.py --per_frame` / `--tsdf` | mast3r | A+B | `slices/`, `dense_mesh.ply` |
-| D1 | `stitch_pointclouds_video.py` | mast3r | A+B | `merged_pointcloud.ply` |
+| D1 | `stitch_seam.py` / `seam_markers.py` | mast3r | A (duct) | `merged_seam.ply` |
 | D2 | `stitch_multiway.py` | mast3r | A+B | `merged_multiway.ply` |
+| D3 | `stitch_pointclouds_video.py` | mast3r | B (legacy) | `merged_pointcloud.ply` |
 
 ---
 
@@ -427,19 +460,3 @@ Adjacent pairs use `poses_metric.npy` (preferred) → `poses_aligned.npy` → `p
 | Fused depth has visible scale jumps frame-to-frame | Stereo overlap too small for affine fit | Lower `--nbhd_thr` / increase `--max_depth` so more pixels qualify |
 | Multiway stitch Z-drift across ≥3 segments | Per-segment gravity residual compounding | Re-enable yaw-only projection in `compute_pose_based_init` (currently disabled — see comment around L215) |
 
----
-
-## MASt3R Default Parameters
-
-Set in `config.txt` per experiment (defaults from `exp_config.py`):
-
-```
-mast3r_scenegraph        : swin-16
-mast3r_matching_conf_thr : 0.0
-mast3r_image_size        : 512
-mast3r_optim_level       : refine+depth
-mast3r_min_conf_thr      : 1.5
-input_source             : video | oakd
-depth_source             : da3 | stereo | fused
-warmup_skip_frames       : 3     # OAK-D stereo warmup; segment_oakd consumes it at seg_000
-```
