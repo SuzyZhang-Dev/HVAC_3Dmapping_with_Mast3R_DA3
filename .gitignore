@@ -1,0 +1,43 @@
+# MASt3R intermediate cache (can be very large)
+data/experiments/*/mast3r_output/cache/
+
+# Last experiment pointer (machine-specific)
+.last_exp
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pth
+*.bin
+*.ckpt
+
+# macOS
+.DS_Store
+
+# Large output files (optional — remove if you want to track results)
+# data/experiments/*/final_output/*.ply
+
+.idea/
+*.mov
+*.mp4
+data/
+third_party/
+
+*.npy
+*.jpg
+*.png
+*.mp4
+*.pth
+
+.claude
+/documentation/
+mast3r_da3_local.Dockerfile
+/experiment-log.md
+/oakd-origin-p0/
+/sessions
+/oakd-duct
+/oakd-origin-noduct
+/figures
+
+Thumbs.db

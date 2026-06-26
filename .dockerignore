@@ -1,0 +1,5 @@
+third_party/mast3r/.venv
+third_party/mast3r/checkpoints
+HVAC_Mapping/data/experiments
+**/__pycache__
+**/*.pyc
