@@ -33,20 +33,50 @@ IMU). See `pipeline.md`.
 | `algorithms.md` | Math and algorithm reference for every non-trivial step |
 | `mast3r_da3_lab.Dockerfile` | Lab backend image (MASt3R + DA3 + Open3D) |
 
-## Environments
+## Setting up the environment
+
+There are two ways to get a working backend, for two kinds of machine.
+
+### Docker (NVIDIA GPU, recommended for reproducible runs)
+
+`mast3r_da3_lab.Dockerfile` is **self-contained**: it clones MASt3R and DA3 at pinned
+commits, applies our IMU rotation-prior patch to MASt3R, installs every dependency, and
+bakes in the MASt3R checkpoint. Clone this repo and build — no local `third_party/` is
+needed.
+
+```bash
+docker build -f mast3r_da3_lab.Dockerfile -t iml-hvac-mapping .
+docker run --gpus all -it -v /path/to/data:/data iml-hvac-mapping
+```
+
+Requires an NVIDIA GPU + nvidia-container-toolkit (MASt3R and DA3 are CUDA-only; the
+image will not run on a Mac). DA3 weights are pulled from Hugging Face on first use.
+
+To save everyone the build, push the image once to the registry and have others pull it:
+
+```bash
+docker pull ghcr.io/ai-skaalaajat/iml-hvac-mapping:latest
+docker run --gpus all -it -v /path/to/data:/data ghcr.io/ai-skaalaajat/iml-hvac-mapping:latest
+```
+
+The IMU rotation prior is baked in but inert by default; enable it per run with
+`-e MY_IMU=1 -e MY_IMU_EXP=<seg exp dir> -e MY_IMU_RIC=<R_ic.npy>` (the IMU→camera
+extrinsic is mandatory). See `algorithms.md` for what it does.
+
+### Conda (macOS / any machine without an NVIDIA GPU)
+
+The pipeline also runs natively on CPU/MPS (this is the macOS path). It uses two conda
+environments because MASt3R and DA3 pin conflicting torch/numpy versions:
 
 | Env | Used for |
 |---|---|
-| `mast3r` (conda) | MASt3R, Open3D, fusion, back-projection, stitching |
-| `da3` (conda) | DA3 depth only (prefix with `KMP_DUPLICATE_LIB_OK=TRUE` on macOS) |
+| `mast3r` | MASt3R, Open3D, fusion, back-projection, stitching |
+| `da3` | DA3 depth only (prefix runs with `KMP_DUPLICATE_LIB_OK=TRUE` on macOS) |
 | `.venv` (Jetson) | On-device capture |
 
-## Vendored dependencies
-
-MASt3R and DA3 are vendored under a `third_party/` folder kept **outside this repo** (it
-is large and gitignored). Place it next to the cloned repository folder, or point
-`MAST3R_ROOT` / `DA3_ROOT` at your checkouts. The Docker image is built from the parent
-directory that contains both this repository and `third_party/`.
+For this path, clone MASt3R and DA3 into a `third_party/` folder next to the repository
+(or point `MAST3R_ROOT` / `DA3_ROOT` at your checkouts) and apply
+`docker/mast3r-imu-prior.patch` to MASt3R for the IMU prior.
 
 ## Getting started
 

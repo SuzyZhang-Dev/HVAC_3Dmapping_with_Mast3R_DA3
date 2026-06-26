@@ -1,0 +1,38 @@
+diff --git a/mast3r/cloud_opt/sparse_ga.py b/mast3r/cloud_opt/sparse_ga.py
+index e5ff343..6a3825a 100644
+--- a/mast3r/cloud_opt/sparse_ga.py
++++ b/mast3r/cloud_opt/sparse_ga.py
+@@ -11,6 +11,12 @@ import torch.nn as nn
+ import torch.nn.functional as F
+ import numpy as np
+ import os
++
++# --- Path-3 IMU rotation-prior hook (inert if my_imu missing or my_imu.ENABLED is False) ---
++try:
++    import my_imu
++except Exception:
++    my_imu = None
+ from collections import namedtuple
+ from functools import lru_cache
+ from scipy import sparse as sp
+@@ -246,6 +252,10 @@ def sparse_scene_optimizer(imgs, subsample, imsizes, pps, base_focals, core_dept
+             del rot
+             assert False, 'inverse kinematic chain not yet implemented'
+ 
++    # --- Path-3 hook A: initialize relative-pose quats from IMU (inert if disabled) ---
++    if my_imu is not None and getattr(my_imu, 'ENABLED', False):
++        my_imu.init_quats(quats, mst)
++
+     # intrinsics parameters
+     if shared_intrinsics:
+         # Optimize a single set of intrinsics for all cameras. Use averages as init.
+@@ -447,6 +457,9 @@ def sparse_scene_optimizer(imgs, subsample, imsizes, pps, base_focals, core_dept
+                 pix_loss = ploss(1 - alpha)
+                 optimizer.zero_grad()
+                 loss = loss_func(K, w2cam, pts3d, pix_loss) + loss_dust3r_w * loss_dust3r(cam2w, pts3d, lossd)
++                # --- Path-3 hook B: IMU relative-rotation prior (inert if disabled) ---
++                if my_imu is not None and getattr(my_imu, 'ENABLED', False):
++                    loss = loss + my_imu.rot_prior(quats, mst)
+                 loss.backward()
+                 optimizer.step()
+ 

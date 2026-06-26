@@ -1,5 +1,8 @@
-third_party/mast3r/.venv
-third_party/mast3r/checkpoints
-HVAC_Mapping/data/experiments
+# Build context is this repository root. Keep it small: only code + the patch are
+# needed (dependencies are cloned inside the image, not copied from here).
+.git
+figures/
+data/
 **/__pycache__
 **/*.pyc
+.DS_Store
