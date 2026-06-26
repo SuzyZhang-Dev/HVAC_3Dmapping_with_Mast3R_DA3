@@ -65,18 +65,22 @@ extrinsic is mandatory). See `algorithms.md` for what it does.
 
 ### Conda (macOS / any machine without an NVIDIA GPU)
 
-The pipeline also runs natively on CPU/MPS (this is the macOS path). It uses two conda
-environments because MASt3R and DA3 pin conflicting torch/numpy versions:
+The pipeline also runs natively on CPU/MPS — this is the macOS path. It builds on two
+upstream models; set each up in its own conda environment by following that project's own
+installation instructions, at the commit this project pins. Clone both into a
+`third_party/` folder next to the repository (or point `MAST3R_ROOT` / `DA3_ROOT` at your
+checkouts):
 
-| Env | Used for |
-|---|---|
-| `mast3r` | MASt3R, Open3D, fusion, back-projection, stitching |
-| `da3` | DA3 depth only (prefix runs with `KMP_DUPLICATE_LIB_OK=TRUE` on macOS) |
-| `.venv` (Jetson) | On-device capture |
+- **MASt3R** — [naver/mast3r](https://github.com/naver/mast3r) `@ f5209af` → the `mast3r`
+  environment (also used for Open3D, fusion, back-projection, and stitching). After
+  installing, apply `docker/mast3r-imu-prior.patch` to it to enable the IMU rotation prior
+  (see [`script/my_imu.py`](script/my_imu.py)).
+- **Depth Anything 3** — [ByteDance-Seed/Depth-Anything-3](https://github.com/ByteDance-Seed/Depth-Anything-3)
+  `@ 9b0c3d4` → the `da3` environment (DA3 depth only; prefix runs with
+  `KMP_DUPLICATE_LIB_OK=TRUE` on macOS).
 
-For this path, clone MASt3R and DA3 into a `third_party/` folder next to the repository
-(or point `MAST3R_ROOT` / `DA3_ROOT` at your checkouts) and apply
-`docker/mast3r-imu-prior.patch` to MASt3R for the IMU prior.
+The two environments are kept separate because MASt3R and DA3 pin conflicting torch/numpy
+versions. Jetson-side capture uses its own `.venv`; see `pipeline.md`.
 
 ## Getting started
 
